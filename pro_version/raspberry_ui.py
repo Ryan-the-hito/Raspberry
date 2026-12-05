@@ -30,6 +30,7 @@ if app is None:
     raise RuntimeError('raspberry_ui: create the QApplication before importing this module')
 
 import glass_kit
+import app_desktop
 from glass_kit import (is_dark_theme, MacNormalButton, WhiteButton, glass_corner_radius,
                        install_window_liquid_glass, install_native_traffic_lights, show_broccoli_message,
                        ask_broccoli_message, liquid_glass_available, smooth_round_rect_path,
@@ -129,12 +130,22 @@ def _picture_view():
     return view
 
 
-def _set_picture(view, image: QImage, keep):
-    """Show `image` in a picture view. `keep` (a list) holds what the layer needs alive."""
+def _set_picture(view, image: QImage, keep, fade_ms=0):
+    """Show `image` in a picture view. `keep` (a list) holds what the layer needs alive. `fade_ms`: the
+    old picture fades into the new one over that time (another screen size while the launcher is up)."""
     contents = glass_kit._qimage_to_layer_contents(image, 1.0)
     if contents is None:
         ns_image = glass_kit._qimage_to_nsimage(image, QSize(image.width(), image.height()))
         contents = ns_image
+    if fade_ms and fade_ms > 0:
+        quartz = _quartz()
+        try:
+            fade = quartz.CATransition.animation()
+            fade.setType_(quartz.kCATransitionFade)
+            fade.setDuration_(float(fade_ms) / 1000.0)
+            view.layer().addAnimation_forKey_(fade, 'contents')
+        except Exception:
+            pass
     keep[:] = [contents]
     view.layer().setContents_(contents)
 
@@ -157,6 +168,7 @@ _QUARTZ_NAMES = (
     'CGBitmapContextCreate', 'CGBitmapContextCreateImage', 'CGColorSpaceCreateWithName', 'CGContextDrawImage',
     'CGContextSetInterpolationQuality', 'CGDataProviderCopyData', 'CGImageGetBytesPerRow',
     'CGImageGetDataProvider', 'CGImageGetHeight', 'CGImageGetWidth', 'CGImageSourceCopyPropertiesAtIndex',
+    'CGGetActiveDisplayList', 'CGDisplayBounds', 'CATransition', 'kCATransitionFade',
     'CGImageSourceCreateThumbnailAtIndex', 'CGImageSourceCreateWithURL', 'CGPreflightScreenCaptureAccess',
     'CGRectMake', 'CGWindowLevelForKey', 'CGWindowListCopyWindowInfo', 'CGWindowListCreateImageFromArray',
     'kCGBitmapByteOrder32Little', 'kCGColorSpaceSRGB', 'kCGDesktopWindowLevelKey', 'kCGImageAlphaNoneSkipFirst',
@@ -189,6 +201,28 @@ def _quartz():
     return Quartz
 
 
+def system_screen_rect(screen) -> QRect:
+    """A screen's rectangle (global points, top-left origin, as Qt counts) as the SYSTEM has it right now.
+    Qt's own idea of it can lag behind a resolution change by a second or more (measured 2026-11-28): the
+    launcher opened in that moment came up at the old size and then had to move. The display is found
+    by its top-left corner (the main screen's is always 0, 0); Qt's rectangle when none matches."""
+    from PyQt6.QtGui import QGuiApplication
+    geo = QRect(screen.geometry())
+    if QGuiApplication.platformName() != 'cocoa':
+        return geo
+    quartz = _quartz()
+    try:
+        _err, ids, count = quartz.CGGetActiveDisplayList(16, None, None)
+        for display in list(ids or [])[:int(count or 0)]:
+            b = quartz.CGDisplayBounds(display)
+            rect = QRect(int(round(b.origin.x)), int(round(b.origin.y)), int(round(b.size.width)), int(round(b.size.height)))
+            if rect.topLeft() == geo.topLeft() and rect.width() > 0 and rect.height() > 0:
+                return rect
+    except Exception:
+        pass
+    return geo
+
+
 def screen_capture_allowed() -> bool:
     """True only when this app may already record the screen. Asking is never done here."""
     quartz = _quartz()
@@ -210,7 +244,8 @@ def _cgimage_to_qimage(cgimage, width: int, height: int):
     quartz.CGContextDrawImage(context, quartz.CGRectMake(0, 0, width, height), cgimage)
     small = quartz.CGBitmapContextCreateImage(context)
     data = quartz.CGDataProviderCopyData(quartz.CGImageGetDataProvider(small))
-    raw = bytes(data)
+    with memoryview(data) as view:      # (not bytes(data): PyObjC 12.2 keeps the CFData alive for ever — 2026-11-29)
+        raw = view.tobytes()
     stride = int(quartz.CGImageGetBytesPerRow(small))
     return QImage(raw, width, height, stride, QImage.Format.Format_RGB32).copy()
 
@@ -400,6 +435,8 @@ class LauncherBackdrop(QObject):
         self._picture_keep = []
         self._effect = None
         self._busy = set()
+        self._fade_ms = 0
+        self._fade_until = 0.0
         self._fetched.connect(self._on_fetched)
 
     # ── what to show ──
@@ -431,6 +468,15 @@ class LauncherBackdrop(QObject):
         elif self.clean:
             self.refresh_async(geometry)
         self._compose()
+
+    def fade_changes(self, ms, within_s=1.5):
+        """The pictures that come within the next `within_s` seconds fade in over `ms` instead of
+        replacing the old one at once (the screen changed size while the launcher is up)."""
+        self._fade_ms = int(ms)
+        self._fade_until = time.time() + float(within_s)
+
+    def fade_ms_now(self) -> int:
+        return self._fade_ms if time.time() < self._fade_until else 0
 
     def warm(self, geometry: QRect):
         """Fetch a screen's wallpaper in the background before the window is ever shown there."""
@@ -536,7 +582,7 @@ class LauncherBackdrop(QObject):
                     view.setFrame_(container.bounds())
                     container.addSubview_positioned_relativeTo_(view, below, None)
             if self._washed is not None:
-                _set_picture(self._picture, self._washed, self._picture_keep)
+                _set_picture(self._picture, self._washed, self._picture_keep, self.fade_ms_now())
                 self._picture.setHidden_(False)
                 self._effect.setHidden_(True)
             else:
@@ -577,10 +623,15 @@ class MenuBarCover(QWidget):
     # below the cover, fading out over about 6 points): the cover reaches that much further down
     SHADOW_ROOM = 10
 
-    def __init__(self, launcher, backdrop):
+    def __init__(self, launcher, backdrop, as_panel=False):
         super().__init__(None)
+        # as_panel ("Show on all Spaces" on, 2026-11-29): a panel that does not take the front, as the launcher.
+        # As a plain window the system had it on the ordinary desktop only (Ryan's log, two minutes after the
+        # start) and it could not be put back while the Dock icon is there → opening over a full-screen app
+        # took him back to the ordinary desktop. A panel can be put back at any time.
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
-                            | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint)
+                            | Qt.WindowType.WindowDoesNotAcceptFocus | Qt.WindowType.NoDropShadowWindowHint
+                            | (Qt.WindowType.Dialog if as_panel else Qt.WindowType.Window))
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -705,6 +756,7 @@ class MenuBarCover(QWidget):
             window.setHasShadow_(False)
             window.invalidateShadow()
             window.setIgnoresMouseEvents_(bool(self._lets_clicks_through))
+            set_non_activating(window, all_spaces_enabled())
             apply_space_behavior(window, all_spaces_enabled())
             self._pin(window)
         except Exception:
@@ -773,7 +825,8 @@ class MenuBarCover(QWidget):
             self._dim_view.setFrame_(host.bounds())
             self._apply_dim()
             if image is not None:
-                _set_picture(self._picture, image, self._picture_keep)
+                _set_picture(self._picture, image, self._picture_keep,
+                             getattr(self._backdrop, 'fade_ms_now', lambda: 0)())
             self._picture.setHidden_(image is None)
             self._effect.setHidden_(image is not None)
         except Exception:
@@ -1077,6 +1130,12 @@ class FolderScrim(QWidget):
         super().__init__(parent)
         self._level = 0.0
         self._picture = None
+        self._old_picture = None    # while one picture fades into the next (set_picture with fade_ms)
+        self._mix = 1.0
+        self._mixer = QVariantAnimation(self)
+        self._mixer.setEasingCurve(QEasingCurve.Type.InOutQuad)
+        self._mixer.valueChanged.connect(self._set_mix)
+        self._mixer.finished.connect(self._mix_done)
         self._fade = QVariantAnimation(self)
         self._fade.setDuration(SCRIM_FADE_MS)
         self._fade.setEasingCurve(QEasingCurve.Type.OutCubic)
@@ -1094,9 +1153,31 @@ class FolderScrim(QWidget):
     def picture(self):
         return self._picture
 
-    def set_picture(self, image):
-        """The blurred picture of what is behind (blurred_content), or None: only the dimming."""
-        self._picture = image if image is not None and not image.isNull() else None
+    def set_picture(self, image, fade_ms=0):
+        """The blurred picture of what is behind (blurred_content), or None: only the dimming.
+        `fade_ms`: the old picture fades into the new one (another screen size while it is up)."""
+        image = image if image is not None and not image.isNull() else None
+        self._mixer.stop()
+        if fade_ms and fade_ms > 0 and self._picture is not None and image is not None and self._level > 0.0:
+            self._old_picture = self._picture
+            self._mix = 0.0
+            self._mixer.setDuration(int(fade_ms))
+            self._mixer.setStartValue(0.0)
+            self._mixer.setEndValue(1.0)
+            self._mixer.start()
+        else:
+            self._old_picture = None
+            self._mix = 1.0
+        self._picture = image
+        self.update()
+
+    def _set_mix(self, value):
+        self._mix = float(value)
+        self.update()
+
+    def _mix_done(self):
+        self._old_picture = None
+        self._mix = 1.0
         self.update()
 
     def _set_level(self, value):
@@ -1142,8 +1223,14 @@ class FolderScrim(QWidget):
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationIn)
             painter.fillRect(self.rect(), QColor(0, 0, 0, round(255 * (1.0 - level))))
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-            painter.setOpacity(level)
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            old, mix = self._old_picture, self._mix
+            if old is not None and mix < 1.0:       # one picture fading into the next: they add up to one
+                painter.setOpacity(level * (1.0 - mix))
+                painter.drawImage(self.rect(), old)
+                painter.setOpacity(level * mix)
+            else:
+                painter.setOpacity(level)
             painter.drawImage(self.rect(), self._picture)
             painter.setOpacity(1.0)
             painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
@@ -1203,9 +1290,9 @@ class FolderPanelGlass(QObject):
             self._place()
         return False
 
-    def retake(self, scrim_colour=None, picture=None):
+    def retake(self, scrim_colour=None, picture=None, fade_ms=0):
         """Take the picture of the launcher's content again (the grid changed). With `picture` (the
-        scrim's blurred one) that is what lies under the glass."""
+        scrim's blurred one) that is what lies under the glass. `fade_ms`: the old one fades into it."""
         if self.glass is None:
             return
         launcher = self._launcher
@@ -1239,7 +1326,7 @@ class FolderPanelGlass(QObject):
         if self._picture is None:
             return
         image.setDevicePixelRatio(1.0)
-        _set_picture(self._picture, image, self._picture_keep)
+        _set_picture(self._picture, image, self._picture_keep, fade_ms)
         self._picture_size = QSize(size)
         self._place()
 
@@ -1541,6 +1628,208 @@ def apply_space_behavior(ns_window, enabled: bool) -> bool:
         return False
 
 
+# ── is the launcher really on the Space the person is looking at? ──
+# 2026-11-29 (Ryan: 「在普通页面点开…它会故意跳转到全屏桌面上再打开」「普通桌面就普通打开，全屏界面就全屏打开」):
+# after a night (sleep / the external screens going and coming back) his launcher still had its marks
+# (0x60181) but the system had it on ONE Space only — Chrome's full-screen one — so opening it from the
+# ordinary desktop took him there. The marks alone said "all is well", so nothing was done. Now the
+# system is asked which Spaces the window is on; is the Space being looked at not among them, the
+# marks are put on again (taken off and back on: the system then places it anew — tried 2026-11-29 with
+# the Dock icon there: back on every Space, full-screen ones too).
+_SPACES_API = {}
+
+
+def _spaces_api():
+    if not _SPACES_API:
+        _SPACES_API['ok'] = False
+        try:
+            from Foundation import NSBundle
+            objc.loadBundleFunctions(NSBundle.bundleWithPath_('/System/Library/Frameworks/CoreGraphics.framework'), _SPACES_API, [
+                ('CGSMainConnectionID', b'i'), ('CGSCopySpacesForWindows', b'@ii@'), ('CGSCopyManagedDisplaySpaces', b'@i')])
+            objc.loadBundleFunctions(NSBundle.bundleWithPath_('/System/Library/Frameworks/ColorSync.framework'), _SPACES_API, [
+                ('CGDisplayCreateUUIDFromDisplayID', b'@I')])
+            _SPACES_API['ok'] = True
+        except Exception:
+            logging.exception('The Spaces functions could not be loaded')
+    return _SPACES_API if _SPACES_API.get('ok') else None
+
+
+def _display_id_of(screen):
+    """The system's display number of a QScreen (by its top-left corner, as system_screen_rect)."""
+    quartz = _quartz()
+    rect = system_screen_rect(screen)
+    try:
+        _err, ids, count = quartz.CGGetActiveDisplayList(16, None, None)
+        for display in list(ids or [])[:int(count or 0)]:
+            b = quartz.CGDisplayBounds(display)
+            if (int(round(b.origin.x)), int(round(b.origin.y))) == (rect.x(), rect.y()):
+                return int(display)
+    except Exception:
+        pass
+    return None
+
+
+def screen_spaces(screen):
+    """(the Space being looked at on this screen, all Spaces of this screen) or None when not known."""
+    api = _spaces_api()
+    if api is None or AppKit is None:
+        return None
+    try:
+        displays = list(api['CGSMainConnectionID']() and api['CGSCopyManagedDisplaySpaces'](api['CGSMainConnectionID']()) or [])
+        if not displays:
+            return None
+        entry = displays[0] if len(displays) == 1 else None     # one entry: "Displays have separate Spaces" off
+        if entry is None:
+            display = _display_id_of(screen)
+            uuid = api['CGDisplayCreateUUIDFromDisplayID'](display) if display is not None else None
+            name = str(_quartz().CFUUIDCreateString(None, uuid)) if uuid is not None else None
+            entry = next((d for d in displays if str(d.get('Display Identifier')) == name), None)
+        if entry is None:
+            return None
+        current = int(entry['Current Space']['ManagedSpaceID'])
+        return current, [int(s['ManagedSpaceID']) for s in entry['Spaces']]
+    except Exception:
+        return None
+
+
+# asking where a window is, telling "taken off every Space" from "never shown", putting it back: one copy for
+# every app of the family (shared/app_desktop.py, 2026-12-04) — all of them have "Show on all Spaces"
+window_spaces = app_desktop.window_spaces
+on_no_space = app_desktop.on_no_space
+put_on_spaces = app_desktop.put_on_spaces
+_seen_on_spaces = app_desktop.seen_on_spaces
+
+
+def ensure_on_current_space(ns_window, screen, label='window') -> str:
+    """Before `ns_window` (marked for every Space) comes up on `screen`: is it on the Space being looked at
+    there? 'ok' / 'repaired' (marks put on again: placed anew at the coming show) / 'lost' (the system had taken
+    it off every Space: its marks are off for this show so that the system places it — the caller puts them on
+    again as soon as it is up) / 'unknown' (nothing known, never shown: left alone). Works for panels; a plain
+    window cannot be put back while the Dock icon is there."""
+    if ns_window is None or screen is None or not all_spaces_enabled():
+        return 'unknown'
+    here = screen_spaces(screen)
+    on = window_spaces(ns_window)
+    if here is None or on is None:
+        return 'unknown'
+    current, of_screen = here
+    if current in on:
+        _seen_on_spaces(ns_window, note=True)
+        return 'ok'
+    if not on:
+        # 2026-12-03 (Ryan: 「顶部…这个遮盖是已经出来的，但是下面这个最主要的部分，它根本就出不来」): his launcher,
+        # hidden for a day, was on NO Space — and a window marked for every Space that is on none is not drawn
+        # when it is shown (the system places plain windows at the show, not these). It used to be taken for
+        # "never shown" here and left alone. Never shown → still left alone (placed at its first show);
+        # shown before and now on none → shown without its marks, as a plain window, which the system places
+        # (the family's shared way, app_desktop). Putting the marks on again (below) does nothing for this
+        # state (tried).
+        if not app_desktop.taken_off_every_space(ns_window):
+            return 'unknown'
+        return 'lost' if app_desktop.show_without_space_marks(ns_window, label) else 'unknown'
+    # not there (also when it was last on another screen: moving it does not bring it onto that screen's
+    # full-screen Spaces by itself) → marks put on again; a panel is then placed on every Space when shown
+    set_non_activating(ns_window, True)
+    try:
+        move = int(getattr(AppKit, 'NSWindowCollectionBehaviorMoveToActiveSpace', 1 << 1))
+        behavior = int(ns_window.collectionBehavior()) & ~move
+        ns_window.setCollectionBehavior_(behavior & ~_space_bits())
+        ns_window.setCollectionBehavior_(behavior | _space_bits())
+    except Exception:
+        logging.exception('%s: the Spaces marks could not be put on again', label)
+        return 'unknown'
+    # (the system places a hidden window anew when it is shown next — right after this, at the opening)
+    logging.warning('%s was not on the Space being looked at (%s, it was on %s): marks put on again',
+                    label, current, on)
+    return 'repaired'
+
+
+def check_on_current_space(ns_window, screen, label='window', expect_log=False) -> str:
+    """Once `ns_window` (marked for every Space) is up on `screen`: is it really on the Space being looked at?
+    'ok' / 'elsewhere' (on other Spaces only: written down, as before — the marks are put on again at the next
+    opening) / 'repaired' / 'failed' / 'unknown'.
+      Up and on NO Space at all, nobody sees it although every program says it is shown: the last resort — the
+    system's own call puts it on the Space being looked at ('repaired'; written down either way).
+      Its marks not on (it came up without them, see ensure_on_current_space: 'lost'): put on again here should
+    that not have been done yet. `expect_log`: this opening came from that state — the outcome is written down."""
+    if ns_window is None or screen is None or not all_spaces_enabled():
+        return 'unknown'
+    try:
+        if int(ns_window.collectionBehavior()) & _space_bits() != _space_bits():
+            apply_space_behavior(ns_window, True)
+    except Exception:
+        pass
+    here = screen_spaces(screen)
+    on = window_spaces(ns_window)
+    if here is None or on is None:
+        return 'unknown'
+    current, of_screen = here
+    if current in on:
+        _seen_on_spaces(ns_window, note=True)
+        if expect_log:
+            logging.warning('After opening: %s is up, marked for every Space again, on %s', label, on)
+        return 'ok'
+    try:
+        state = 'panel %s, marks %#x' % (bool(ns_window.isKindOfClass_(AppKit.NSPanel)), int(ns_window.collectionBehavior()))
+    except Exception:
+        state = 'state not known'
+    last = _seen_on_spaces(ns_window)
+    if on:
+        logging.warning('After opening: %s is not on the Space being looked at (%s) but on %s (%s)', label, current, on, state)
+        return 'elsewhere'
+    put_on_spaces(ns_window, [current])
+    after = window_spaces(ns_window) or []
+    if current in after:
+        logging.warning('After opening: %s was up but on no Space at all (%s; last seen on its Spaces: %s): put on the Space '
+                        'being looked at, now on %s', label, state, last, after)
+        _seen_on_spaces(ns_window, note=True)
+        return 'repaired'
+    logging.error('After opening: %s is up but on no Space at all (%s; last seen on its Spaces: %s) and could not be put '
+                  'on the Space being looked at (%s)', label, state, last, current)
+    return 'failed'
+
+
+def menu_bar_glyph() -> QPixmap:
+    """The black-and-white menu-bar icon (Actions › Menu-bar icon › Black and white; Ryan's own colourful
+    picture is the other one): 3 × 3 small rounded squares (a launcher's grid), drawn black on clear — a
+    template the system shows white on a dark menu bar, black on a light one (2026-11-29)."""
+    ratio = 2
+    side = 18
+    pixmap = QPixmap(side * ratio, side * ratio)
+    pixmap.setDevicePixelRatio(ratio)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(0, 0, 0))
+    cell, gap = 4.0, 1.75
+    start = (side - (3 * cell + 2 * gap)) / 2.0
+    for row in range(3):
+        for col in range(3):
+            painter.drawRoundedRect(QRectF(start + col * (cell + gap), start + row * (cell + gap), cell, cell), 1.2, 1.2)
+    painter.end()
+    return pixmap
+
+
+def set_non_activating(ns_window, on: bool) -> bool:
+    """A panel (NSPanel) that does not take the front from the app in front: such a panel can be put on
+    every Space — other apps' full-screen ones too — while the Dock icon is there, and put back there
+    when the system took it off (tried 2026-11-29). It still takes the keyboard. Plain windows: nothing."""
+    if ns_window is None or AppKit is None:
+        return False
+    try:
+        if not ns_window.isKindOfClass_(AppKit.NSPanel):
+            return False
+        mask = int(ns_window.styleMask())
+        bit = int(getattr(AppKit, 'NSWindowStyleMaskNonactivatingPanel', 1 << 7))
+        wanted = (mask | bit) if on else (mask & ~bit)
+        if wanted != mask:
+            ns_window.setStyleMask_(wanted)
+        return True
+    except Exception:
+        return False
+
+
 def widget_ns_window(widget):
     """A top-level widget's own NSWindow (None off the Mac screen, or when unsure whose window it is)."""
     from PyQt6.QtGui import QGuiApplication
@@ -1585,7 +1874,11 @@ def follow_all_spaces(widget) -> bool:
                 window.setStyleMask_(mask | non_activating)
     except Exception:
         pass
-    return apply_space_behavior(window, all_spaces_enabled())
+    done = apply_space_behavior(window, all_spaces_enabled())
+    # hidden for long and taken off every Space by the system meanwhile, it would not be drawn (2026-12-03): the
+    # family's shared way (asked at every show, the switch on or off — that is how a window counts as "shown before")
+    app_desktop.keep_window_on_its_spaces(window, type(widget).__name__)
+    return done
 
 
 def set_all_spaces(enabled: bool):
@@ -1719,7 +2012,11 @@ def ask_text(parent, title: str, label: str, text: str = '', ok_text=None, cance
     dialog.adjustSize()
     edit.setFocus()
     accepted = dialog.exec() == QDialog.DialogCode.Accepted
-    return edit.text(), accepted
+    answer = edit.text()
+    # a new dialog each time, a child of the window it was asked over: it is deleted once read (2026-11-29, Ryan:
+    # "内存占用那么大，都不释放的吗" — each closed one stayed with the window, ~2.4 MB a time)
+    dialog.deleteLater()
+    return answer, accepted
 
 
 class BusyBar(QWidget):

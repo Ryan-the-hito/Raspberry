@@ -3,9 +3,14 @@
 
 block_cipher = None
 
-# Last synced from the source folder 2026-11-27: Raspberry/pro/Raspberry_v0.0.20.py (+ glass_kit.py,
-# raspberry_ui.py, smooth_widgets.py, app_mcp_host.py, raspberry_mcp.py, i18n/*.qm).
-# Replaced files: ~/Downloads/Raspberrynew_backup_20261127.
+# Last synced from the source folder 2026-12-04: Raspberry/pro/Raspberry_v1.0.0new3 (a launcher the system took off every Space while it
+# was hidden opens all the same; + raspberry_ui.py, app_desktop.py). Nothing new to bundle or to sign.
+# Replaced files: ~/Downloads/Raspberrynew_backup_20261204_1.0.0new3 (before that: …_backup_20261130_1.0.0).
+# 1.0.0 is built in two steps: `pyinstaller --clean --noconfirm Raspberry.spec` (→ dist/Raspberry Agent.app), then
+# `./make_raspberry_app.sh dist` (→ dist/Raspberry.app = what is shipped); the signing commands are at the top of
+# make_raspberry_app.sh.
+# 2026-11-28: com.ryanthehito.raspberry.plist is no longer bundled — "Start on login" (app_desktop.LoginItem)
+# writes ~/Library/LaunchAgents/com.ryanthehito.raspberry.plist itself, with the app's real path + "autostart".
 
 # The version comes from Raspberry.py's VERSION (same folder): the one-click update compares the
 # installed app's version with the release, so the two must never differ.
@@ -14,13 +19,14 @@ with open(os.path.join(SPECPATH, 'Raspberry.py'), encoding='utf-8') as _handle:
     __version__ = re.search(r'^VERSION\s*=\s*["\']([0-9.]+)["\']', _handle.read(), re.M).group(1)
 
 info_plist = {
-    # no Dock icon at the very start: Raspberry shows it itself (show_dock_icon) — at once, or, with
-    # "Show on all Spaces" on, after its windows are marked (they then reach full-screen Spaces)
+    # no Dock icon at the very start: Raspberry shows it itself (show_dock_icon) at once when "Show on all Spaces"
+    # is off; with it on (2026-11-29) never — the outer Raspberry.app is the Dock icon (make_raspberry_app.sh)
     'LSUIElement': True,
     #'LSBackgroundOnly': True,
     'NSHumanReadableCopyright': 'Copyright © 2025 Yixiang SHEN. All rights reserved.',
-    # the build number follows the version's last number, as before (0.0.16 was build 16)
-    'CFBundleVersion': __version__.split('.')[-1],
+    # the build number only ever grows: major × 10000 + minor × 100 + last (0.0.16 was 16 and 0.0.20 is 20, as
+    # before; 1.0.0 = 10000 — the last number alone would have made 1.0.0 build 0, below the released 0.0.20)
+    'CFBundleVersion': str(sum(int(part) * weight for part, weight in zip(__version__.split('.'), (10000, 100, 1)))),
     'CFBundleShortVersionString': __version__,
     "LSApplicationCategoryType": "public.app-category.productivity",
     "com.apple.security.app-sandbox": True,
@@ -37,7 +43,10 @@ a = Analysis(
     ['Raspberry.py'],
     pathex=[SPECPATH],
     binaries=[],
-    datas=[('Raspberry_desk.icns', '.'), ('Raspberry_menu.png', '.'), ('wechat50.png', '.'), ('wechat20.png', '.'), ('wechat10.png', '.'), ('wechat5.png', '.'), ('alipay50.png', '.'), ('alipay20.png', '.'), ('alipay10.png', '.'), ('alipay5.png', '.'), ('com.ryanthehito.raspberry.plist', '.'), ('lporg', '.'),
+    # Raspberry_menu.icns = the menu-bar icon (Ryan's picture, 2026-11-29; with "Show on all Spaces" on)
+    # Raspberry_desk2.icns = the glass Dock icon (Actions › Dock icon, 2026-11-29; make_raspberry_app.sh also puts it
+    # into the Dock tile plug-in)
+    datas=[('Raspberry_desk.icns', '.'), ('Raspberry_desk2.icns', '.'), ('Raspberry_menu.png', '.'), ('Raspberry_menu.icns', '.'), ('wechat50.png', '.'), ('wechat20.png', '.'), ('wechat10.png', '.'), ('wechat5.png', '.'), ('alipay50.png', '.'), ('alipay20.png', '.'), ('alipay10.png', '.'), ('alipay5.png', '.'), ('lporg', '.'),
            # the translations go to Resources/i18n (Raspberry copies that folder out on every start); config.yml is lporg's
            ('zh_CN.qm', 'i18n'), ('ja_JP.qm', 'i18n'), ('config.yml', '.')],
     # 2026-11-16 (Liquid Glass): glass_kit.py, raspberry_ui.py and smooth_widgets.py lie next to Raspberry.py
@@ -46,7 +55,11 @@ a = Analysis(
                    # 2026-11-23: the tools for an assistant app (imported inside a function at start; app_mcp_host is
                    # also the --mcp-stdio bridge, imported at the very top of Raspberry.py)
                    'app_mcp_host', 'raspberry_mcp',
-                   'PyQt6.QtTest'],   # glass_kit lets go of the right mouse button after a native menu with it
+                   'PyQt6.QtTest',    # glass_kit lets go of the right mouse button after a native menu with it
+                   # 2026-11-28 (shared Mac parts): app_desktop = start on login, one copy at a time (QLockFile +
+                   # QLocalServer from QtNetwork), Dock click, system notifications (pyobjc's UserNotifications,
+                   # imported inside functions), the error log; glass_kit now imports numpy (the soft shadow)
+                   'app_desktop', 'PyQt6.QtNetwork', 'UserNotifications', 'numpy'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -86,11 +99,15 @@ coll = COLLECT(
     upx_exclude=[],
     name='Raspberry',
 )
+# 2026-11-29 (Ryan's way, so Raspberry opens over full-screen apps from the Dock): what PyInstaller builds is the
+# program itself, "Raspberry Agent.app" (no Dock icon, its own bundle id). make_raspberry_app.sh then puts it into
+# Raspberry.app/Contents/Helpers/ — the outer Raspberry.app (bundle id com.ryanthehito.raspberry, the one the
+# one-click update and the Dock know) is only the small Dock shell (raspberry-dock.c). Ship the OUTER app.
 app = BUNDLE(
     coll,
-    name='Raspberry.app',
+    name='Raspberry Agent.app',
     icon='Raspberry_desk.icns',
     info_plist=info_plist,
-    bundle_identifier='com.ryanthehito.raspberry',
+    bundle_identifier='com.ryanthehito.raspberry.agent',
     version=__version__,
 )

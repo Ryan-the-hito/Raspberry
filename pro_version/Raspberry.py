@@ -17,12 +17,14 @@ import math
 import datetime
 import plistlib
 import subprocess
+import shlex
+import urllib.parse
 import yaml
 import json
 import time
-from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+import app_desktop      # the Mac parts every app of the family has (shared/app_desktop.py, 2026-11-28)
 from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QGridLayout, QPushButton, QLineEdit, QMenu, QLabel, QHBoxLayout, QSizePolicy, QMenuBar, QMessageBox, QFileDialog, QGraphicsOpacityEffect, QGraphicsDropShadowEffect, QDialog, QTextEdit, QToolButton, QProgressBar, QSlider, QWidgetAction, QInputDialog
+    QApplication, QWidget, QVBoxLayout, QGridLayout, QPushButton, QLineEdit, QMenu, QLabel, QHBoxLayout, QSizePolicy, QMenuBar, QMessageBox, QFileDialog, QGraphicsOpacityEffect, QGraphicsDropShadowEffect, QDialog, QTextEdit, QToolButton, QProgressBar, QSlider, QWidgetAction, QInputDialog, QSystemTrayIcon
 )
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QFont, QPalette, QColor, QGuiApplication, QPainterPath, QRegion, QMouseEvent, QTextOption, QFontMetrics, QLinearGradient, QPen, QBrush, QAction, QSurfaceFormat, QCursor, QDrag
 from PyQt6.QtCore import Qt, QObject, QPropertyAnimation, QVariantAnimation, QRect, pyqtSignal, QSize, QPoint, QRectF, QTimer, QThread, QEasingCurve, QParallelAnimationGroup, QAbstractAnimation, QEvent, QPointF, QCoreApplication, QElapsedTimer, QEventLoop, QTranslator, QLocale, QLibraryInfo, pyqtSlot, QMargins, QMimeData
@@ -41,7 +43,7 @@ from PyQt6 import sip
 # requests / bs4 / html2text: loaded by the update check when it runs (about 0.35 s less at every start)
 if sys.platform == "darwin":
     import objc
-    from Foundation import NSBundle, NSObject, NSNotificationCenter, NSSelectorFromString, NSDistributedNotificationCenter, NSUserDefaults, NSFileManager, NSAppleEventManager
+    from Foundation import NSBundle, NSObject, NSNotificationCenter, NSSelectorFromString, NSDistributedNotificationCenter, NSUserDefaults, NSFileManager, NSAppleEventManager, NSURL
     from AppKit import NSWorkspace, NSImage, NSApp
     from PyQt6.QtGui import QImage
 
@@ -61,6 +63,23 @@ SETTINGS_DIR = os.path.join(DATA_DIR, 'Settings')
 BACKUPS_DIR = os.path.join(DATA_DIR, 'Backups')
 CACHE_DIR = os.path.join(os.path.expanduser("~/Library/Caches"), BUNDLE_ID)
 MOVE_NOTICE_FILE = os.path.join(DATA_DIR, '.moved_notice_pending')
+
+# ── the same Mac parts as the other apps of the family (Ryan 2026-11-28: 「全部统一成 Broccoli 的做法」) ──
+#   the log file      …/com.ryanthehito.raspberry/raspberry_errors.log (+ raspberry_crash.log after a hard crash)
+#   only one copy     a second start (another copy of the .app, `open -n`, the terminal) asks this one to
+#                     open the launcher and quits — before it moves data or builds anything
+#   Start on login    ~/Library/LaunchAgents/com.ryanthehito.raspberry.plist (the same label and file as
+#                     before, so a switch that was on stays on); it opens the app where it really is with
+#                     "autostart" (it used to name a fixed /Applications path, from a file in the app)
+# Only the real program does the first two; a test that loads this file decides for itself.
+LOGIN_ITEM = app_desktop.LoginItem(BUNDLE_ID, APP_SUPPORT_DIR)
+SINGLE_INSTANCE = None
+NOTIFIER = None         # system notifications (set up by the real program's start)
+if __name__ == "__main__":
+    app_desktop.install_error_log(APP_SUPPORT_DIR, 'raspberry')
+    SINGLE_INSTANCE = app_desktop.SingleInstance(BUNDLE_ID, APP_SUPPORT_DIR)
+    if not SINGLE_INSTANCE.acquire():
+        sys.exit(0)     # the copy that runs was asked to open its launcher
 
 
 def data_path(name) -> str:
@@ -171,7 +190,7 @@ ALIAS_NAME_MAP_FILE = data_path('alias_names.json')
 LANG_FILE = setting_path('lang')
 HIDDEN_APPS_FILE = data_path('hidden_apps.json')
 PAGES_FILE = data_path('pages.json')      # with separate pages: which page each icon is on
-VERSION = "0.0.20"
+VERSION = "1.0.0"       # Ryan 2026-11-30: 「版本号升级到 1.0.0，这是一个大更新」
 NAME = 'Raspberry'      # one Raspberry now: no "Pro" in any name (Ryan 2026-11-18)
 
 os.environ["QT_QUICK_BACKEND"] = "metal"
@@ -192,8 +211,7 @@ def load_display_name_map():
 
 def save_display_name_map(data: dict):
     try:
-        with open(DISPLAY_NAME_MAP_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        app_desktop.write_json_atomic(DISPLAY_NAME_MAP_FILE, data)      # never left half written
     except Exception:
         pass
 
@@ -210,8 +228,7 @@ def load_alias_name_map():
 
 def save_alias_name_map(data: dict):
     try:
-        with open(ALIAS_NAME_MAP_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        app_desktop.write_json_atomic(ALIAS_NAME_MAP_FILE, data)
     except Exception:
         pass
 
@@ -302,6 +319,7 @@ if __name__ == "__main__" and not STARTED_WITHOUT_DOCK_ICON:
 # UI STYLE BOOK: /Users/ryanshen/Documents/A-workingfilewithp3.11/UI_STYLEBOOK_macOS27.md (section 5.13).
 # The glass functions are Broccoli's, in glass_kit.py; Raspberry's own parts are in raspberry_ui.py.
 import glass_kit
+glass_kit.set_translation_context('Raspberry')     # the shared kit's strings are in this app's .ts context
 import raspberry_ui
 from glass_kit import WhiteButton, MacNormalButton, on_theme_changed, install_theme_observer
 from raspberry_ui import make_native_glass_window, install_native_glass_window_class
@@ -458,9 +476,10 @@ def start_assistant_tools(window, card_dir=None) -> bool:
 
         launch = None
         if getattr(sys, 'frozen', False):           # the built app can be opened again; quietly ("autostart")
+            # the program itself ("Raspberry Agent.app" inside Raspberry.app since 2026-11-29), started quietly
             bundle = str(Path(sys.executable).parent.parent.parent)
             if bundle.endswith('.app'):
-                launch = {'bundle_id': 'com.ryanthehito.raspberry', 'path': bundle, 'args': ['autostart']}
+                launch = {'bundle_id': _bundle_info_id(bundle) or 'com.ryanthehito.raspberry', 'path': bundle, 'args': ['autostart']}
         host = raspberry_mcp.build_host(globals(), window)
         if not host.start(run_on_main=run_on_main, launch=launch, card_dir=card_dir):
             return False
@@ -534,28 +553,28 @@ def load_translation(app, lang: str = None):
             break
 
 
+# The files of groups and order are written beside the old one and then take its place (a crash or a
+# full disk never leaves half a file); one that cannot be read is kept beside it as …damaged-<time> and
+# Raspberry starts as with no file instead of not starting (2026-11-28, the same in every app).
+def _json_list(path) -> list:
+    data = app_desktop.read_json(path, [])
+    return data if isinstance(data, list) else []
+
+
 def save_main_order(order):
-    with open(MAIN_ORDER_FILE, 'w') as f:
-        json.dump(order, f)
+    app_desktop.write_json_atomic(MAIN_ORDER_FILE, order, ensure_ascii=True, indent=None)
 
 
 def load_main_order():
-    if not os.path.exists(MAIN_ORDER_FILE):
-        return []
-    with open(MAIN_ORDER_FILE, 'r') as f:
-        return json.load(f)
+    return _json_list(MAIN_ORDER_FILE)
 
 
 def save_app_order(app_paths):
-    with open(APP_ORDER_FILE, 'w') as f:
-        json.dump(app_paths, f)
+    app_desktop.write_json_atomic(APP_ORDER_FILE, app_paths, ensure_ascii=True, indent=None)
 
 
 def load_app_order():
-    if not os.path.exists(APP_ORDER_FILE):
-        return []
-    with open(APP_ORDER_FILE, 'r') as f:
-        return json.load(f)
+    return _json_list(APP_ORDER_FILE)
 
 # ── where apps are looked for ──
 # Always: the Mac's Applications folders. On request (menu, off by default — Ryan 2026-11-16: 「加进来，
@@ -607,8 +626,7 @@ def load_hidden_apps() -> list:
 
 def save_hidden_apps(paths):
     try:
-        with open(HIDDEN_APPS_FILE, "w", encoding="utf-8") as f:
-            json.dump(list(dict.fromkeys(paths)), f, ensure_ascii=False)
+        app_desktop.write_json_atomic(HIDDEN_APPS_FILE, list(dict.fromkeys(paths)), indent=None)
     except Exception:
         pass
 
@@ -622,15 +640,11 @@ def allowed_app_paths(paths):
 
 
 def save_app_paths(app_paths):
-    with open(APP_PATHS_FILE, 'w') as f:
-        json.dump(app_paths, f)
+    app_desktop.write_json_atomic(APP_PATHS_FILE, app_paths, ensure_ascii=True, indent=None)
 
 
 def load_app_paths():
-    if not os.path.exists(APP_PATHS_FILE):
-        return []
-    with open(APP_PATHS_FILE, 'r') as f:
-        return json.load(f)
+    return [p for p in _json_list(APP_PATHS_FILE) if isinstance(p, str)]
 
 
 def sync_app_paths():
@@ -705,7 +719,8 @@ def get_finder_icon(app_path):
     image_data = nsimage.TIFFRepresentation()
     if image_data is None:
         return QIcon()
-    qimage = QImage.fromData(bytes(image_data))
+    with memoryview(image_data) as view:    # (not bytes(): PyObjC 12.2 keeps the NSData alive for ever — 2026-11-29)
+        qimage = QImage.fromData(view.tobytes())
     pil_img = ImageQt.fromqimage(qimage).convert("RGBA")
     # 修复 premultiplied alpha
     r, g, b, a = pil_img.split()
@@ -837,10 +852,7 @@ def load_bundle_name_memo() -> dict:
 
 def save_bundle_name_memo(memo: dict):
     try:
-        tmp = BUNDLE_NAME_MEMO_FILE + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump(memo, f, ensure_ascii=False)
-        os.replace(tmp, BUNDLE_NAME_MEMO_FILE)
+        app_desktop.write_json_atomic(BUNDLE_NAME_MEMO_FILE, memo, indent=None)
     except Exception:
         pass
 
@@ -946,19 +958,17 @@ def save_groups(groups):
             'name': group['name'],
             'apps': [app['path'] for app in group['apps']]
         })
-    with open(GROUPS_FILE, 'w') as f:
-        json.dump(data, f)
+    app_desktop.write_json_atomic(GROUPS_FILE, data, ensure_ascii=True, indent=None)
 
 
 def load_groups(apps):
-    if not os.path.exists(GROUPS_FILE):
-        return []
-    with open(GROUPS_FILE, 'r') as f:
-        data = json.load(f)
+    data = _json_list(GROUPS_FILE)      # a damaged file must not stop the start
     app_dict = {app['path']: app for app in apps}
     groups = []
     for group in data:
-        group_apps = [app_dict[path] for path in group['apps'] if path in app_dict]
+        if not isinstance(group, dict) or not isinstance(group.get('name'), str) or not isinstance(group.get('apps'), list):
+            continue
+        group_apps = [app_dict[path] for path in group['apps'] if isinstance(path, str) and path in app_dict]
         if group_apps:
             groups.append({
                 'name': group['name'],
@@ -1111,13 +1121,267 @@ def safe_delete_widget(w):
         pass
 
 
-# 拖拽排序常量（与你现有布局一致）
+# The grid's columns × rows: the menu's "Rows and columns" (Ryan 2026-11-28: 「需要增加一个自定义行列数的
+# 功能」), 7 × 5 unless changed. Read everywhere at the moment of use (set_grid_size), never copied.
 GRID_COLS = 7
 GRID_ROWS = 5
+GRID_COLS_CHOICES = tuple(range(4, 13))
+GRID_ROWS_CHOICES = tuple(range(3, 9))
 CELL_FULL = 140               # an icon's cell (icon 100 + its name) when the screen has the room
-CELL_MIN = 88                 # never smaller than this
-ICON_W = 140                  # the cell in use now (set_cell_size): the 7 × 5 cells always fit the screen
+CELL_MIN = 64                 # never smaller than this (88 until 2026-11-28: more rows / columns need the room)
+ICON_W = 140                  # the cell in use now (set_cell_size): the grid's cells always fit the screen
 ICON_H = 140
+
+
+def set_grid_size(cols, rows) -> bool:
+    """The grid's columns × rows from now on. True when it changed."""
+    global GRID_COLS, GRID_ROWS
+    cols, rows = int(cols), int(rows)
+    if cols not in GRID_COLS_CHOICES or rows not in GRID_ROWS_CHOICES:
+        return False
+    changed = (cols, rows) != (GRID_COLS, GRID_ROWS)
+    GRID_COLS, GRID_ROWS = cols, rows
+    return changed
+
+
+def read_grid_size_setting():
+    """(columns, rows) saved by the menu; 7 × 5 when nothing (or nothing valid) is saved."""
+    try:
+        with open(setting_path("grid_size"), "r", encoding="utf-8") as f:
+            cols, rows = (int(v) for v in f.read().strip().lower().split("x"))
+        if cols in GRID_COLS_CHOICES and rows in GRID_ROWS_CHOICES:
+            return cols, rows
+    except Exception:
+        pass
+    return 7, 5
+
+
+def write_grid_size_setting(cols, rows):
+    try:
+        with open(setting_path("grid_size"), "w", encoding="utf-8") as f:
+            f.write("%dx%d" % (int(cols), int(rows)))
+    except Exception:
+        pass
+
+
+# The menu-bar icon (there with "Show on all Spaces" on): Ryan's colourful picture (Raspberry_menu.icns) or the
+# black-and-white 3 × 3 squares — the menu's "Menu-bar icon" (Ryan 2026-11-29: 「两种都不错，这个白色的也不错，
+# 或许可以做成设置里可以互相切换」, chose a submenu with the two; the colourful one unless changed)
+MENU_BAR_ICON_STYLES = ('colour', 'mono')
+
+
+def read_menu_bar_icon_style() -> str:
+    try:
+        with open(setting_path("menu_bar_icon"), "r", encoding="utf-8") as f:
+            style = f.read().strip()
+        if style in MENU_BAR_ICON_STYLES:
+            return style
+    except Exception:
+        pass
+    return 'colour'
+
+
+def write_menu_bar_icon_style(style):
+    try:
+        with open(setting_path("menu_bar_icon"), "w", encoding="utf-8") as f:
+            f.write(style)
+    except Exception:
+        pass
+
+
+# The Dock icon: the menu's "Dock icon" — Classic (Raspberry_desk.icns) unless changed, or Glass
+# (Raspberry_desk2.icns). Ryan 2026-11-29: 「我还希望做一个 dock icon 可以切换的功能」; chose Apple's Dock tile
+# plug-in, a notice when the person has to do the one step, the menu as the menu-bar icon's.
+#   Raspberry's own Dock icon (there with "Show on all Spaces" off)  → set here (set_own_dock_icon)
+#   the Dock shell's (Raspberry.app in the Dock, never running)      → the plug-in dock_shell/RaspberryDockTile.m
+#     draws it: it reads the choice from the preferences of BUNDLE_ID (key DockIcon) when macOS loads it (at login,
+#     or when Raspberry is put into the Dock) and hears a change at once (<channel>.dockIcon, object = the choice);
+#     it answers <channel>.dockTile.ping with <channel>.dockTile.pong — no answer = not loaded yet.
+DOCK_ICON_STYLES = ('classic', 'glass')
+DOCK_ICON_FILES = {'classic': 'Raspberry_desk.icns', 'glass': 'Raspberry_desk2.icns'}
+# (tests set these: no preferences kept, their own notification names — the real plug-in never hears a test)
+DOCK_TILE_DOMAIN = os.environ.get('RASPBERRY_DOCK_TILE_DOMAIN', BUNDLE_ID)
+DOCK_TILE_CHANNEL = os.environ.get('RASPBERRY_DOCK_TILE_CHANNEL', BUNDLE_ID)
+DOCK_TILE_ANSWER_MS = 1500
+DOCK_TILE_HEARD = []                 # times the plug-in answered
+
+
+def read_dock_icon_style() -> str:
+    try:
+        with open(setting_path("dock_icon"), "r", encoding="utf-8") as f:
+            style = f.read().strip()
+        if style in DOCK_ICON_STYLES:
+            return style
+    except Exception:
+        pass
+    return 'classic'
+
+
+def write_dock_icon_style(style):
+    try:
+        with open(setting_path("dock_icon"), "w", encoding="utf-8") as f:
+            f.write(style)
+    except Exception:
+        pass
+
+
+def tell_dock_tile(style):
+    """The plug-in's side: the choice kept where it reads it when loaded, and told now."""
+    try:
+        if DOCK_TILE_DOMAIN:
+            defaults = NSUserDefaults.alloc().initWithSuiteName_(DOCK_TILE_DOMAIN)
+            defaults.setObject_forKey_(style, 'DockIcon')
+            defaults.synchronize()
+    except Exception:
+        logging.exception('The Dock icon choice could not be kept for the Dock tile plug-in')
+    try:
+        NSDistributedNotificationCenter.defaultCenter().postNotificationName_object_userInfo_deliverImmediately_(
+            DOCK_TILE_CHANNEL + '.dockIcon', style, None, True)
+    except Exception:
+        pass
+
+
+def set_own_dock_icon(style):
+    """Raspberry's own Dock icon while it runs (it has one with "Show on all Spaces" off). Classic in the packaged
+    program = its own icon as the system draws it; from the source there is no own icon, so the file."""
+    try:
+        if style == 'classic' and getattr(sys, 'frozen', False):
+            NSApp.setApplicationIconImage_(None)
+            return
+        image = NSImage.alloc().initWithContentsOfFile_(BasePath + DOCK_ICON_FILES[style])
+        if image is not None:
+            NSApp.setApplicationIconImage_(image)
+    except Exception:
+        pass
+
+
+def dock_shell_bundle():
+    """The Raspberry.app around this program that carries the Dock tile plug-in (the packaged app, or the
+    development shell pro/dock_shell/Raspberry.app); None when run otherwise (from VS Code)."""
+    try:
+        path = Path(str(NSBundle.mainBundle().bundlePath()))
+    except Exception:
+        return None
+    outermost = None
+    for candidate in [path] + list(path.parents):
+        if candidate.suffix == '.app':
+            outermost = candidate
+    if outermost is None or not (outermost / 'Contents' / 'PlugIns' / 'RaspberryDockTile.docktileplugin').is_dir():
+        return None
+    return outermost
+
+
+if sys.platform == 'darwin':
+    class _DockTileAnswer(NSObject):
+        def heard_(self, note):
+            DOCK_TILE_HEARD.append(time.time())
+
+
+# Raspberry put into the Dock by itself (Ryan 2026-11-30: 「新用户的话直接第一次打开就弹弹弹然后就消失了，这不好」; then, about
+# a question + a tick item: 「我不要这种操作…你不能让用户手动再去点一下」「改成…自动加入到 dock 里面，它默认是开着的…即便用户把
+# 这个东西从 dock 里面移除掉之后，下一次打开的时候检测到没有在 Dock 里面，还是会把它自动加进去，除非用户把自动加入 Dock 给
+# 取消掉」). With "Show on all Spaces" on the program has no Dock icon of its own and the Dock shell quits at once, so
+# the icon stays only when Raspberry.app is kept in the Dock. Actions › "Add to Dock automatically" (on unless
+# switched off): at the first opening of each start, Raspberry.app not in the Dock → put there, nothing asked.
+# macOS has no call for that: the entry is written into the Dock's own settings and the Dock is restarted once
+# (it is gone for about a second). Once per start — never a Dock restarted at every opening if it did not hold.
+# (tests set these: no domain = all of this off, or their own domain and no restart — never the real Dock)
+DOCK_PREFS_DOMAIN = os.environ.get('RASPBERRY_DOCK_PREFS_DOMAIN', 'com.apple.dock')
+DOCK_RESTART_COMMAND = os.environ.get('RASPBERRY_DOCK_RESTART', '/usr/bin/killall Dock')
+
+
+def dock_keep_bundle():
+    """The Raspberry.app that can be kept in the Dock: the Dock shell, where it will stay (not a copy macOS runs
+    from a random folder because it was never moved out of Downloads, not one on a disk image)."""
+    bundle = dock_shell_bundle()
+    if bundle is None or not DOCK_PREFS_DOMAIN:
+        return None
+    text = str(bundle)
+    if '/AppTranslocation/' in text or text.startswith('/Volumes/'):
+        return None
+    return bundle
+
+
+def _dock_entry_path(entry) -> str:
+    try:
+        url = str(entry['tile-data']['file-data']['_CFURLString'])
+    except Exception:
+        return ''
+    if url.startswith('file://'):
+        url = urllib.parse.unquote(urllib.parse.urlparse(url).path)
+    return url.rstrip('/')
+
+
+def _dock_entry_is(entry, bundle) -> bool:
+    path = _dock_entry_path(entry)
+    return bool(path) and os.path.realpath(path) == os.path.realpath(str(bundle))
+
+
+def _dock_apps():
+    defaults = NSUserDefaults.alloc().initWithSuiteName_(DOCK_PREFS_DOMAIN)
+    defaults.synchronize()
+    return defaults, list(defaults.arrayForKey_('persistent-apps') or [])
+
+
+def _restart_dock():
+    if DOCK_RESTART_COMMAND:
+        subprocess.Popen(shlex.split(DOCK_RESTART_COMMAND), env=clean_env_for_child())
+
+
+def read_auto_add_to_dock() -> bool:
+    try:
+        with open(setting_path("auto_add_to_dock"), "r", encoding="utf-8") as f:
+            return f.read().strip() != '0'
+    except Exception:
+        return True
+
+
+def write_auto_add_to_dock(on):
+    try:
+        with open(setting_path("auto_add_to_dock"), "w", encoding="utf-8") as f:
+            f.write('1' if on else '0')
+    except Exception:
+        pass
+
+
+def dock_has(bundle) -> bool:
+    try:
+        return any(_dock_entry_is(entry, bundle) for entry in _dock_apps()[1])
+    except Exception:
+        return False
+
+
+def add_to_dock(bundle) -> bool:
+    """Raspberry.app as the last app in the Dock; True when it is there afterwards."""
+    try:
+        defaults, apps = _dock_apps()
+        if any(_dock_entry_is(entry, bundle) for entry in apps):
+            return True
+        url = NSURL.fileURLWithPath_isDirectory_(str(bundle), True).absoluteString()
+        apps.append({'tile-type': 'file-tile',
+                     'tile-data': {'file-data': {'_CFURLString': str(url), '_CFURLStringType': 15},
+                                   'file-label': bundle.stem}})
+        defaults.setObject_forKey_(apps, 'persistent-apps')
+        defaults.synchronize()
+        _restart_dock()
+        return True
+    except Exception:
+        logging.exception('Raspberry could not be added to the Dock')
+        return False
+
+
+def grid_cell_for(room_h, room_w, cols=None, rows=None) -> int:
+    """The largest cell (at most CELL_FULL) with which cols × rows fit a grid of room_h × room_w
+    (room_w: between the grid's side margins; 10 between two columns). May be under CELL_MIN = does not fit."""
+    cols = GRID_COLS if cols is None else int(cols)
+    rows = GRID_ROWS if rows is None else int(rows)
+    return int(min(CELL_FULL, room_h // rows, (room_w - (cols - 1) * 10) // cols))
+
+
+def name_lines(cell, font) -> int:
+    """How many lines of its name an icon of this cell shows: two when they fit under the icon, else one."""
+    line = QFontMetrics(font).lineSpacing()
+    return 2 if int(cell) - icon_side(cell) - 4 >= 2 * line else 1
 
 
 def cell_size() -> int:
@@ -1940,7 +2204,7 @@ class AppButton(QPushButton):
         name = app_info['name']
         font = self.text_label.font()
         max_width = cell - 10
-        max_lines = 2
+        max_lines = name_lines(cell, font)      # small cells (more rows): one line, not a cut-off second
 
         display_text = multiline_elide_with_firstline(name, font, max_width, max_lines)
         self.text_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -2167,7 +2431,7 @@ class GroupTile(QLabel):
             self._glass.set_opacity(self._opacity * (1.0 - self._veil))
 
     def paintEvent(self, event):
-        if not raspberry_ui.glass_active(self):
+        if not raspberry_ui.glass_active(self) or getattr(self, '_plate_for_picture', False):
             painter = QPainter(self)
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(QPen(QColor(255, 255, 255, 90), 1.0))
@@ -2209,7 +2473,7 @@ class GroupButton(QPushButton):
         name = group['name']
         font = self.text_label.font()
         max_width = cell - 10
-        max_lines = 2
+        max_lines = name_lines(cell, font)      # small cells (more rows): one line, not a cut-off second
 
         display_text = multiline_elide_with_firstline(name, font, max_width, max_lines)
         self.text_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -3059,6 +3323,7 @@ class GroupWidget(QWidget):
         cell = fit['cell']
         chrome_height = fit['chrome']
         self._fit = fit
+        self._grid_dims = (GRID_COLS, GRID_ROWS)      # built for these (the menu's "Rows and columns")
         self._cell = cell
         self._btn_pitch = int(round(152 * cell / float(CELL_FULL)))
         self._row_height = cell + 10
@@ -3255,7 +3520,8 @@ class GroupWidget(QWidget):
         (and the glass of what is on the panel) above the glass of the new icons."""
         if self._panel_glass is None or not self._panel_glass.active():
             return
-        self._panel_glass.retake(picture=self.main_window.scrim.picture())
+        self._panel_glass.retake(picture=self.main_window.scrim.picture(),
+                                 fade_ms=self.main_window.backdrop.fade_ms_now())
         self._panel_glass.raise_views()
         for child in self.findChildren(QWidget):
             helper = getattr(child, '_broccoli_child_glass', None)
@@ -3325,7 +3591,7 @@ class GroupWidget(QWidget):
 
     def _make_page_buttons(self, apps, page):
         """The buttons of one page, each at its place in the grid (not shown yet)."""
-        apps_per_row = 7
+        apps_per_row = GRID_COLS
         start = page * self.items_per_page
         buttons = []
         for idx, app in enumerate(apps[start:start + self.items_per_page]):
@@ -3497,7 +3763,7 @@ class GroupWidget(QWidget):
             return
         for btn in btns:
             btn.icon_label.setStyleSheet("")
-        apps_per_row = 7
+        apps_per_row = GRID_COLS
         if self.focus_index == -1:
             self.focus_index = 0
         else:
@@ -3514,7 +3780,7 @@ class GroupWidget(QWidget):
             return
         for btn in btns:
             btn.icon_label.setStyleSheet("")
-        apps_per_row = 7
+        apps_per_row = GRID_COLS
         if self.focus_index == -1:
             self.focus_index = 0
         else:
@@ -3928,7 +4194,14 @@ class LaunchpadWindow(QWidget):
 
         screen = QApplication.primaryScreen().geometry()
         self.setGeometry(screen)
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint)
+        # "Show on all Spaces" on: the system window is a panel that does not take the front (2026-11-29). A
+        # plain window that the system has taken off the other Spaces (after a night: on Chrome's full-screen
+        # Space only — opening it from the ordinary desktop took Ryan there) can never be put back while
+        # the Dock icon is there; a panel can, at any time (tried: back on every Space, full-screen ones
+        # too). Looks and works the same; it still takes the keyboard. Off: the plain window, as before.
+        self._as_panel = all_spaces_setting_on()
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+                            | (Qt.WindowType.Dialog if self._as_panel else Qt.WindowType.Window))
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowOpacity(1)
         self._mouse_press_pos = None
@@ -3939,7 +4212,8 @@ class LaunchpadWindow(QWidget):
         self.alias_name_map = load_alias_name_map()
         self.groups = load_groups(self.apps)
         self.current_page = 0
-        self.items_per_page = 35
+        set_grid_size(*read_grid_size_setting())        # the menu's "Rows and columns"
+        self.items_per_page = GRID_COLS * GRID_ROWS
         self._page_sizes = None
         try:
             with open(setting_path("independent_pages"), "r") as f:
@@ -3989,7 +4263,7 @@ class LaunchpadWindow(QWidget):
         self.backdrop.clean = self.read_clean_wallpaper_setting()
         self.backdrop.changed.connect(self.update)
         # the system menu bar is covered while the launcher is up (Ryan 2026-11-21: as the system's Launchpad)
-        self.menu_bar_cover = raspberry_ui.MenuBarCover(self, self.backdrop)
+        self.menu_bar_cover = raspberry_ui.MenuBarCover(self, self.backdrop, as_panel=self._as_panel)
         self.scrim = raspberry_ui.FolderScrim(self)
         self.scrim.levelChanged.connect(self._veil_group_tiles)
         self.scrim.levelChanged.connect(lambda _level: self.menu_bar_cover.set_dim(self.scrim.colour()))
@@ -3997,9 +4271,32 @@ class LaunchpadWindow(QWidget):
         raspberry_ui.on_theme(self._on_theme_changed)
         # a Dock that is showing: the content keeps clear of it (Ryan 2026-11-16)
         self._dock_insets = (0, 0, 0)
+        # a screen changed while the launcher is hidden (another resolution, the Dock, a screen plugged in or
+        # out): once it has settled the launcher is laid out for it in the background, so that opening it
+        # has nothing left to do (Ryan 2026-11-28: 「在后台在换的时候就自动探测到分辨率变化，用户点的时候
+        # 就已经换好了」)
+        self._prefit_timer = QTimer(self)
+        self._prefit_timer.setSingleShot(True)
+        self._prefit_timer.setInterval(self.PREFIT_SETTLE_MS)
+        self._prefit_timer.timeout.connect(self._prefit_hidden)
+        self._prefit_token = None
+        self._display_serial = 0
         for _screen in QGuiApplication.screens():
             self._watch_screen(_screen)
         QGuiApplication.instance().screenAdded.connect(self._watch_screen)
+        QGuiApplication.instance().screenAdded.connect(lambda *_a: self._schedule_prefit())
+        QGuiApplication.instance().screenRemoved.connect(lambda *_a: self._schedule_prefit())
+        # … and the system's own notice: Qt's "the screen changed" signal can come a good while after the
+        # change (measured 2026-11-28: > 1.5 s, and on the real screen the hidden launcher was not fitted
+        # before it was opened)
+        self._screen_notice = None
+        if sys.platform == 'darwin' and QGuiApplication.platformName() == 'cocoa':
+            try:
+                self._screen_notice = NSNotificationCenter.defaultCenter().addObserverForName_object_queue_usingBlock_(
+                    'NSApplicationDidChangeScreenParametersNotification', None, None,
+                    lambda _note: self._schedule_prefit())
+            except Exception:
+                self._screen_notice = None
         # the wallpaper of the screen the mouse is on is fetched now, in the background: the first opening
         # of the launcher does not wait for it
         _start_screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
@@ -4155,6 +4452,38 @@ class LaunchpadWindow(QWidget):
         self.all_spaces_action.setChecked(self._show_on_all_spaces)
         self.all_spaces_action.triggered.connect(self.toggle_show_on_all_spaces)
         self.menu.addAction(self.all_spaces_action)
+        # the menu-bar icon's picture: two to choose from (Ryan 2026-11-29); greyed while the switch above is
+        # off (the icon is there only with it on)
+        self.menu_bar_icon_style_menu = QMenu(self.tr("🎨 Menu-bar icon"), self)
+        self.menu_bar_icon_style_actions = {}
+        for style, label in (('colour', self.tr("Colourful")), ('mono', self.tr("Black and white"))):
+            act = self.menu_bar_icon_style_menu.addAction(label, lambda _checked=False, s=style: self.set_menu_bar_icon_style(s))
+            act.setCheckable(True)
+            self.menu_bar_icon_style_actions[style] = act
+        self.menu_bar_icon_colour_action = self.menu_bar_icon_style_actions['colour']   # the assistant's switch
+        self._tick_menu_bar_icon_style(read_menu_bar_icon_style())
+        self.menu_bar_icon_style_menu.setEnabled(self._show_on_all_spaces)
+        self.menu.addMenu(self.menu_bar_icon_style_menu)
+        # the Dock icon: two to choose from, the same way (Ryan 2026-11-29)
+        self.dock_icon_style_menu = QMenu(self.tr("🖼 Dock icon"), self)
+        self.dock_icon_style_actions = {}
+        for style, label in (('classic', self.tr("Classic")), ('glass', self.tr("Glass"))):
+            act = self.dock_icon_style_menu.addAction(label, lambda _checked=False, s=style: self.set_dock_icon_style(s))
+            act.setCheckable(True)
+            self.dock_icon_style_actions[style] = act
+        self.dock_icon_glass_action = self.dock_icon_style_actions['glass']       # the assistant's switch
+        self.menu.addMenu(self.dock_icon_style_menu)
+        # Raspberry.app put into the Dock by itself (Ryan 2026-11-30), on unless switched off. Only with the
+        # switch above on (without it Raspberry has its own Dock icon) and from the Dock shell
+        self.auto_add_to_dock_action = QAction(self.tr("📌 Add to Dock automatically"), self)
+        self.auto_add_to_dock_action.setCheckable(True)
+        self.auto_add_to_dock_action.triggered.connect(lambda checked=False: self.set_auto_add_to_dock(checked))
+        self.menu.addAction(self.auto_add_to_dock_action)
+        self.menu.aboutToShow.connect(self._tick_auto_add_to_dock)
+        self._tick_auto_add_to_dock()
+        self._dock_checked_this_start = False
+        self._dock_tile_listener = None
+        self._apply_dock_icon_style(read_dock_icon_style())
         raspberry_ui.set_all_spaces(self._show_on_all_spaces)
         # True while the marks are the ones put on before the Dock icon appeared (they reach full-screen Spaces)
         self._spaces_marks_from_birth = False
@@ -4162,15 +4491,10 @@ class LaunchpadWindow(QWidget):
         self.action10 = QAction(self.tr("🛠️ Start on login"))
         self.action10.setCheckable(True)
         self.menu.addAction(self.action10)
-        plist_filename = 'com.ryanthehito.raspberry.plist'
-        launch_agents_dir = Path.home() / "Library" / "LaunchAgents"
-        launch_agents_dir.mkdir(parents=True, exist_ok=True)
-        destination = launch_agents_dir / plist_filename
-        if os.path.exists(destination):
-            self.action10.setChecked(True)
-        else:
-            self.action10.setChecked(False)
+        self.action10.setChecked(LOGIN_ITEM.is_enabled())
         self.action10.triggered.connect(self.login_start)
+        # the tick follows the file also when it was removed elsewhere (System Settings › Login Items)
+        self.menu.aboutToShow.connect(lambda: self.action10.setChecked(LOGIN_ITEM.is_enabled()))
         # restart
         self.action8 = QAction(self.tr("🔁 Click to restart"))
         self.menu.addAction(self.action8)
@@ -4183,6 +4507,11 @@ class LaunchpadWindow(QWidget):
         self.compact_mode_action.setChecked(self.compact_mode)
         self.compact_mode_action.triggered.connect(self.toggle_compact_mode)
         self.menu.addAction(self.compact_mode_action)
+        # the grid's rows and columns (Ryan 2026-11-28)
+        self.grid_size_menu = QMenu(self.tr("▦ Rows and columns"), self)
+        self.grid_size_menu.aboutToShow.connect(self.fill_grid_size_menu)
+        self.menu.addMenu(self.grid_size_menu)
+        self.fill_grid_size_menu()
 
 
         # 动画速度初始值
@@ -4260,15 +4589,19 @@ class LaunchpadWindow(QWidget):
             act.setCheckable(True)
             act.triggered.connect(lambda _, c=code: self.change_language(c))
             self.lang_menu.addAction(act)
+        # Edit (Cut / Copy / Paste) as in every app of the family: tools like PopClip look for it
+        glass_kit.install_edit_menu(self.menu_bar)
+        # "Show on all Spaces" on: Raspberry has no Dock icon at all (the Dock shows a small shell app that only
+        # wakes it — Ryan's way, 2026-11-19 / 2026-11-29), so its menus live in a menu-bar icon
+        self.menu_bar_icon = None
+        if STARTED_WITHOUT_DOCK_ICON:
+            self._install_menu_bar_icon()
 
         self.clear_cache_worker = None
 
-        # a newer version? asked 3 s after the start and once a day (in a background thread); the update
-        # window comes up by itself when one is out, or when the last install left something to say
-        self.update_check_timer = QTimer(self)
-        self.update_check_timer.setInterval(86400 * 1000)
-        self.update_check_timer.timeout.connect(lambda: self.win_update.checkupdate(popup_when_ready=True))
-        self.update_check_timer.start()
+        # a newer version? asked once, 3 s after the start (in a background thread; no daily check any more —
+        # the same as the other apps, 2026-11-28); the update window comes up by itself when one is out (not
+        # at a start at login: then only the system notification), or when the last install left something to say
         QTimer.singleShot(3000, lambda: self.win_update.checkupdate(popup_when_ready=True))
 
         # 滑动翻页
@@ -4371,8 +4704,7 @@ class LaunchpadWindow(QWidget):
                 'main': main_ids,
             }
         try:
-            with open(USER_APPS_MEMORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(dict(places, apps=records), f, ensure_ascii=False)
+            app_desktop.write_json_atomic(USER_APPS_MEMORY_FILE, dict(places, apps=records), indent=None)
         except Exception:
             pass
         gone_ids = set(id(a) for a in gone)
@@ -4453,8 +4785,7 @@ class LaunchpadWindow(QWidget):
         self.group_dict = {g['name']: g for g in self.groups}
         save_groups(self.groups)
         try:
-            with open(USER_APPS_MEMORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(dict(places, apps=records), f, ensure_ascii=False)
+            app_desktop.write_json_atomic(USER_APPS_MEMORY_FILE, dict(places, apps=records), indent=None)
         except Exception:
             pass
 
@@ -4484,8 +4815,7 @@ class LaunchpadWindow(QWidget):
         places = self._load_user_app_places()
         places['hidden_names'] = names
         try:
-            with open(USER_APPS_MEMORY_FILE, "w", encoding="utf-8") as f:
-                json.dump(places, f, ensure_ascii=False)
+            app_desktop.write_json_atomic(USER_APPS_MEMORY_FILE, places, indent=None)
         except Exception:
             pass
 
@@ -4545,7 +4875,8 @@ class LaunchpadWindow(QWidget):
         room = self.group_available_rect().size()
         fit = group_panel_fit(room.width(), room.height(), len(panel.group['apps']), cell_size())
         centred = self.group_panel_rect(panel)
-        if all(fit[k] == panel._fit[k] for k in ('rows', 'cell', 'chrome', 'side')):
+        if (all(fit[k] == panel._fit[k] for k in ('rows', 'cell', 'chrome', 'side'))
+                and getattr(panel, '_grid_dims', None) == (GRID_COLS, GRID_ROWS)):
             if not panel.is_morphing() and panel.geometry() != centred:
                 panel.setGeometry(centred)
             return
@@ -4558,10 +4889,23 @@ class LaunchpadWindow(QWidget):
             panel.goto_page_immediate(min(first_shown // panel.items_per_page, panel.slide_page_count() - 1))
 
     def _refresh_group_glass(self):
+        # while things glide (_glide_from) the blurred picture behind the group is already the new one
+        # (made before the glide started); making it again now (≈ 0.1 s of blur) would stall the slide
+        # halfway (seen on the real screen 2026-11-28: 5–6 frames in 0.3 s) — once, after it, is enough
+        left = getattr(self, '_glide_end', 0.0) - time.time()
+        if left > 0:
+            if not getattr(self, '_glass_refresh_waiting', False):
+                self._glass_refresh_waiting = True
+
+                def later():
+                    self._glass_refresh_waiting = False
+                    self._refresh_group_glass()
+                QTimer.singleShot(int(left * 1000) + 30, later)
+            return
         panel = self.group_widget
         try:
             if panel is not None and panel.isVisible():
-                self.scrim.set_picture(self._blurred_behind_group())
+                self.scrim.set_picture(self._blurred_behind_group(), fade_ms=self.backdrop.fade_ms_now())
                 self._veil_group_tiles(self.scrim.level())
                 panel.refresh_panel_glass()
         except RuntimeError:
@@ -4614,38 +4958,80 @@ class LaunchpadWindow(QWidget):
         sides_changed = (insets[0], insets[2]) != (self._dock_insets[0], self._dock_insets[2])
         self._dock_insets = insets
         layout = self.main_content.content_layout
+        if self._glide_wanted():
+            self._glide(lambda: self._apply_dock_margins(insets, sides_changed))
+        else:
+            self._apply_dock_margins(insets, sides_changed)
+        return True
+
+    def _apply_dock_margins(self, insets, sides_changed):
+        layout = self.main_content.content_layout
         self.main_content.set_content_margins(raspberry_ui.content_margins(insets))
         layout.activate()
         if self.isVisible():
-            # compact: its gap follows the grid's height, and its own side margins were just reset
-            if self.fit_cells() or sides_changed or getattr(self, 'compact_mode', False):
-                self._finish_reflow()        # an animation still running holds the buttons about to go
-                self.display_apps(self.filtered_apps, self.current_page)  # other cells / columns by width
-            elif self.group_widget is not None:
-                QTimer.singleShot(0, self._refresh_group_glass)
-            if self.group_widget is not None:
-                QTimer.singleShot(0, self.refit_group_panel)
-        return True
+            def work():
+                # compact: its gap follows the grid's height, and its own side margins were just reset
+                if self.fit_cells() or sides_changed or getattr(self, 'compact_mode', False):
+                    self._finish_reflow()        # an animation still running holds the buttons about to go
+                    self.display_apps(self.filtered_apps, self.current_page)  # other cells / columns by width
+                elif self.group_widget is not None:
+                    QTimer.singleShot(0, self._refresh_group_glass)
+                if self.group_widget is not None:
+                    if getattr(self, '_gliding', False) or self._glide_wanted():
+                        self.refit_group_panel()         # now: the glide starts from the old panel
+                    else:
+                        QTimer.singleShot(0, self.refit_group_panel)
+            work()
+
+    def _glide_wanted(self) -> bool:
+        return self.isVisible() and not getattr(self, '_fitting_at_show', False)
 
     def fit_cells(self) -> bool:
         """Set the icons' cell so that 7 columns × 5 rows fit between the search field and the page
         dots on this screen (Ryan 2026-11-16: the icons must not push into each other). True = changed.
         The room is what the layout really gives the grid, not an estimate."""
+        if not self._relayout_content():
+            return False
+        room = self._grid_room()
+        if room is None:                          # not laid out yet: the next display fits it
+            return False
+        return set_cell_size(grid_cell_for(*room))
+
+    def _relayout_content(self) -> bool:
+        """The search, grid and dots get their places for the window's size now. Hidden (the background
+        fitting, the menu before the first opening) Qt keeps a resize for the show and redoes no layout by
+        itself: the layouts are told so here. False = the content is gone."""
         content = self.main_content
         try:
             if content.size() != self.size():
                 content.setGeometry(self.rect())
-            if content.layout() is not None:
-                content.layout().activate()
-            content.content_layout.activate()
+            for layout in (content.layout(), content.content_layout):
+                if layout is not None:
+                    if not self.isVisible():
+                        layout.invalidate()
+                    layout.activate()
         except RuntimeError:
             return False
+        return True
+
+    def _grid_room(self):
+        """(height, width) the grid's cells share now (width between its side margins), or None before the
+        layout has given the grid its place. Call after fit_cells' layout pass (or let fit_cells call it)."""
+        content = self.main_content
         grid = content.grid_widget
         room_h = grid.height()
-        room_w = grid.width() - sum(content.side_margins) - 2 * content.grid_side_margin - (GRID_COLS - 1) * 10
-        if room_h < 5 * 40 or room_w < 7 * 40:   # not laid out yet: the next display fits it
-            return False
-        return set_cell_size(min(CELL_FULL, room_h // GRID_ROWS, room_w // GRID_COLS))
+        room_w = grid.width() - sum(content.side_margins) - 2 * content.grid_side_margin
+        if room_h < 3 * 40 or room_w < 4 * 40:
+            return None
+        return room_h, room_w
+
+    def grid_fits(self, cols, rows) -> bool:
+        """cols × rows fit the launcher's screen now with icons of at least CELL_MIN (the menu greys out
+        the rest)."""
+        if not self._relayout_content():
+            return True
+        room = self._grid_room()
+        return room is None or grid_cell_for(room[0], room[1], cols, rows) >= CELL_MIN
 
     def _refit_after_layout(self):
         """The layout settled after a display: if the room turned out different, lay the icons out again."""
@@ -4679,8 +5065,74 @@ class LaunchpadWindow(QWidget):
     def _on_available_geometry_changed(self, *_args):
         QTimer.singleShot(0, self._recheck_dock)
 
+    PREFIT_SETTLE_MS = 300          # a screen change counts as over when nothing changed for this long
+
+    PREFIT_RECHECKS = 3             # the system's notice may come before Qt knows the new size: look again
+    PREFIT_RECHECK_MS = 500
+
+    def _schedule_prefit(self):
+        try:
+            if self.isVisible():
+                return
+        except RuntimeError:
+            return
+        self._prefit_rechecks = self.PREFIT_RECHECKS
+        self._prefit_timer.start(self.PREFIT_SETTLE_MS)     # (again): waits for the change to settle
+
+    def _prefit_screen(self):
+        """The screen the launcher will most likely open on: the one it was last opened on, else the
+        one the mouse is on."""
+        name = getattr(self, '_last_screen_name', None)
+        for screen in QGuiApplication.screens():
+            if name is not None and screen.name() == name:
+                return screen
+        return QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+
+    def _layout_token(self):
+        """What the icons on the page were laid out for: when it is still the same at the next opening,
+        nothing is laid out again."""
+        return (QRect(self.geometry()), getattr(self, '_display_serial', 0), self.current_page, cell_size(),
+                tuple(self._dock_insets), GRID_COLS, GRID_ROWS, bool(getattr(self, 'compact_mode', False)),
+                self.main_content.search_bar.text())
+
+    def _prefit_hidden(self) -> bool:
+        """The launcher is hidden and a screen changed: every changed screen's wallpaper is fetched (in the
+        background) and the launcher is laid out at the size of the screen it will open on — the window,
+        the margins kept for the Dock, the icons' size, the page. True = it was laid out again."""
+        if self.isVisible():
+            return False
+        for screen in QGuiApplication.screens():
+            self.backdrop.warm(screen.geometry())
+        screen = self._prefit_screen()
+        if screen is None:
+            return False
+        geometry = raspberry_ui.system_screen_rect(screen)     # the system's size: Qt's can lag behind
+        self.backdrop.warm(geometry)
+        # the insets the opening will use: none when the launcher hides the Dock (showEvent)
+        insets = raspberry_ui.dock_insets(geometry) if getattr(self, '_force_show_dock', False) else (0, 0, 0)
+        if (geometry == self.geometry() and geometry == getattr(self, '_laid_out_for', None)
+                and tuple(int(v) for v in insets) == tuple(self._dock_insets)):
+            if getattr(self, '_prefit_rechecks', 0) > 0:     # Qt may not know the new size yet
+                self._prefit_rechecks -= 1
+                self._prefit_timer.start(self.PREFIT_RECHECK_MS)
+            return False
+        self._prefit_rechecks = 0
+        self._finish_reflow()
+        self.setGeometry(geometry)
+        self.main_content.setGeometry(self.rect())
+        self.apply_dock_insets(insets)       # hidden: only the margins
+        self.fit_cells()
+        self.display_apps(self.filtered_apps, self.current_page)
+        self._laid_out_for = QRect(geometry)
+        self._prefit_token = self._layout_token()
+        # an open group (left open at the last closing) is fitted when the launcher is up again
+        self._group_refit_pending = self.group_widget is not None
+        return True
+
     def _watch_screen(self, screen):
         screen.availableGeometryChanged.connect(self._on_available_geometry_changed)
+        screen.geometryChanged.connect(lambda *_args: self._schedule_prefit())
+        screen.availableGeometryChanged.connect(lambda *_args: self._schedule_prefit())
         # another resolution while the launcher is up (Ryan 2026-11-27): followed at once, not at the next opening
         screen.geometryChanged.connect(lambda *_args, screen=screen: QTimer.singleShot(
             0, lambda: self._follow_screen_size() if self.isVisible() and self.screen() is screen else None))
@@ -4692,19 +5144,174 @@ class LaunchpadWindow(QWidget):
             return False
         if geometry is None:
             screen = self.screen() or QGuiApplication.primaryScreen()
-            geometry = screen.geometry()
-        if QRect(geometry) == self.geometry():
+            geometry = raspberry_ui.system_screen_rect(screen)
+        # not "is the window this size?": on the real screen the system gives the window the new size
+        # before this runs (measured 2026-11-28) — what counts is the size everything was laid out for
+        if QRect(geometry) == self.geometry() and QRect(geometry) == getattr(self, '_laid_out_for', None):
             return False
         self._show_serial = getattr(self, '_show_serial', 0) + 1     # the check after showing looked at the old size
-        self.setGeometry(QRect(geometry))
-        self.main_content.setGeometry(self.rect())
-        self.backdrop.prepare(self.geometry())
-        self.apply_dock_insets()
-        self._finish_reflow()
-        self.fit_cells()
-        self.display_apps(self.filtered_apps, self.current_page)
-        self._refit_open_group()
+
+        def work():
+            self.setGeometry(QRect(geometry))
+            self.main_content.setGeometry(self.rect())
+            self.backdrop.prepare(self.geometry())
+            self._laid_out_for = QRect(self.geometry())
+            self.apply_dock_insets()
+            self._finish_reflow()
+            self.fit_cells()
+            self.display_apps(self.filtered_apps, self.current_page)
+            self._refit_open_group()
+        self._glide(work)
         return True
+
+    # ── the glide (Ryan 2026-11-28) ──
+    # Normally the launcher is laid out for a new screen size before it is opened (_prefit_hidden) and opens
+    # in the right place. Only as a fallback — the screen changes while it is up, the Dock turns out other
+    # than expected just after it opened — everything that has to move SLIDES there instead of jumping
+    # (Ryan: 「万一出现了点开的时候要跳的时候，你才要通过动画的方式平稳地去过渡」): the icons (growing / shrinking
+    # on the way when their size changes), the search, the page dots, an open group's panel (its glass with
+    # it), and the wallpaper / the dimmed layer / the picture under the panel's glass fade into the new ones.
+    GLIDE_MS = 300
+
+    def _glide_place(self, widget) -> QRect:
+        return QRect(widget.mapTo(self, QPoint(0, 0)), widget.size())
+
+    def _glide(self, work):
+        """Run work() (which lays the launcher out again) and let what moved slide from where it was."""
+        if not self.isVisible() or getattr(self, '_fitting_at_show', False) or getattr(self, '_gliding', False):
+            return work()
+        self._finish_reflow()
+        grid = self.main_content.grid_widget
+        icons = {}
+        for button in grid.findChildren(QPushButton, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            key = self._reflow_key(button)
+            if key is not None and button.isVisible():
+                icons[key] = QRect(button.geometry())
+        content = self.main_content
+        pieces = {'search': self._glide_place(content.search_widget), 'dots': self._glide_place(content.page_indicator_widget)}
+        panel = self.group_widget
+        panel_before = None
+        if panel is not None and panel.isVisible() and not panel.is_morphing():
+            panel_before = (panel, QRect(panel.geometry()))
+        self.backdrop.fade_changes(self.GLIDE_MS)
+        self._gliding = True
+        try:
+            result = work()
+        finally:
+            self._gliding = False
+        try:
+            self._glide_from(icons, pieces, panel_before)
+        except RuntimeError:
+            pass
+        return result
+
+    def _glide_from(self, icons, pieces, panel_before):
+        grid = self.main_content.grid_widget
+        self._settle_grid()
+        moving = []
+        ms = self.GLIDE_MS
+
+        def slide(widget, prop, start, end):
+            anim = QPropertyAnimation(widget, prop, widget)
+            anim.setDuration(ms)
+            anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+            anim.setStartValue(start)
+            anim.setEndValue(end)
+            return anim
+
+        for button in grid.findChildren(QPushButton, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            key = self._reflow_key(button)
+            old = icons.get(key)
+            if old is None or not button.isVisible():
+                continue
+            new = QRect(button.geometry())
+            if old == new:
+                continue
+            if old.size() == new.size():
+                button.move(old.topLeft())
+                moving.append(slide(button, b"pos", old.topLeft(), new.topLeft()))
+                continue
+            # another size: its picture at the new size goes from the old place and size to the new ones;
+            # the button itself (with a group's glass) comes in where it lands
+            tile = getattr(button, 'icon_label', None)
+            if isinstance(tile, GroupTile):
+                tile._plate_for_picture = True        # the glass is in no picture: its plate stands in
+            try:
+                picture = button.grab()
+            finally:
+                if isinstance(tile, GroupTile):
+                    tile._plate_for_picture = False
+            flyer = QLabel(grid)
+            flyer.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            flyer.setScaledContents(True)
+            flyer.setPixmap(picture)
+            flyer.setGeometry(old)
+            flyer.show()
+            flyer.raise_()
+            effect = QGraphicsOpacityEffect(button)
+            effect.setOpacity(0.0)
+            button.setGraphicsEffect(effect)
+            if isinstance(button, GroupButton):
+                button.bind_fade(effect)
+            anim = slide(flyer, b"geometry", old, new)
+
+            def landed(button=button, effect=effect, flyer=flyer):
+                try:
+                    if not sip.isdeleted(button) and button.graphicsEffect() is effect:
+                        if isinstance(button, GroupButton):
+                            button.icon_label.set_glass_opacity(1.0)
+                        button.setGraphicsEffect(None)
+                except RuntimeError:
+                    pass
+                safe_delete_widget(flyer)
+
+            anim.finished.connect(landed)
+            moving.append(anim)
+        # the search and the page dots (their glass follows their moves)
+        content = self.main_content
+        for name, widget in (('search', content.search_widget), ('dots', content.page_indicator_widget)):
+            old = pieces.get(name)
+            now = self._glide_place(widget)
+            if old is None or old.topLeft() == now.topLeft():
+                continue
+            parent = widget.parentWidget()
+            start = parent.mapFrom(self, old.topLeft()) if parent is not None else old.topLeft()
+            end = widget.pos()
+            widget.move(start)
+            moving.append(slide(widget, b"pos", start, end))
+        # an open group's panel: from its old place and size to the new ones (a panel built again for the
+        # new room grows / shrinks from the old one's rectangle, its content as one picture meanwhile)
+        if panel_before is not None:
+            old_panel, old_rect = panel_before
+            panel = self.group_widget
+            if panel is not None and panel.isVisible() and not sip.isdeleted(panel):
+                new_rect = QRect(panel.geometry())
+                if new_rect != old_rect:
+                    if new_rect.size() == old_rect.size() and panel is old_panel:
+                        panel.move(old_rect.topLeft())
+                        moving.append(slide(panel, b"pos", old_rect.topLeft(), new_rect.topLeft()))
+                    else:
+                        panel.begin_morph(1.0)
+                        panel.setGeometry(old_rect)
+                        anim = slide(panel, b"geometry", old_rect, new_rect)
+
+                        def grown(panel=panel):
+                            try:
+                                if not sip.isdeleted(panel) and panel.is_morphing():
+                                    panel.end_morph()
+                                    self._refresh_group_glass()
+                            except RuntimeError:
+                                pass
+
+                        anim.finished.connect(grown)
+                        moving.append(anim)
+        self._reflow = list(getattr(self, '_reflow', None) or []) + moving
+        if moving:
+            self._glide_end = time.time() + ms / 1000.0
+            # the glass under the group tiles moves at once, Qt draws on its next turn: draw with it
+            moving[0].valueChanged.connect(lambda _value, grid=grid: grid.repaint() if not sip.isdeleted(grid) else None)
+        for anim in moving:
+            anim.start()
 
     def _sync_scrim(self) -> bool:
         """The dimmed, blurred layer behind an open group covers the whole window at the size it has now
@@ -4730,6 +5337,16 @@ class LaunchpadWindow(QWidget):
         super().resizeEvent(event)
         if self._sync_scrim():
             QTimer.singleShot(0, self._refresh_group_glass)     # its picture, once the layout has settled
+        # another resolution while the launcher is up: the system resizes this window first and Qt's
+        # "the screen changed" signal comes a good while later (measured 2026-11-28, sometimes > 1.5 s) →
+        # the window's new size is the moment to follow (the wallpaper too); the signal stays as a backstop.
+        # Only when the SCREEN has another size: a window squeezed by the system (Stage Manager) is not
+        # fought over here (that is _check_show_landing's, once)
+        laid_out = getattr(self, '_laid_out_for', None)
+        screen = self.screen()
+        if (self.isVisible() and laid_out is not None and screen is not None and not getattr(self, '_fitting_at_show', False)
+                and QRect(screen.geometry()) != laid_out and QRect(self.geometry()) != laid_out):
+            QTimer.singleShot(0, self._follow_screen_size)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
@@ -4947,7 +5564,8 @@ class LaunchpadWindow(QWidget):
             self._animate_reflow(before)
 
     def display_apps(self, apps, page=0, prebuilt=None):
-        """Lay the page out. `prebuilt`: the page's 35 buttons already exist (they slid in): keep them."""
+        """Lay the page out. `prebuilt`: the page's buttons already exist (they slid in): keep them."""
+        self._display_serial = getattr(self, '_display_serial', 0) + 1
         grid_layout = self.main_content.grid_layout
         grid_widget = self.main_content.grid_widget
         slide = getattr(self, '_page_slide', None)
@@ -4990,20 +5608,21 @@ class LaunchpadWindow(QWidget):
             page_items = self.main_order[start:end]
 
         # 常量
-        MAX_COLS = 7
-        MAX_ROWS = 5
-        # the cell that lets 7 × 5 fit this screen (smaller screens, a Dock in the way: smaller icons,
+        MAX_COLS = GRID_COLS        # the menu's "Rows and columns"
+        MAX_ROWS = GRID_ROWS
+        # the cell that lets the grid fit this screen (smaller screens, a Dock in the way: smaller icons,
         # never icons pushed into each other); every row and column the same size
         if self.fit_cells() and prebuilt:
             for w in prebuilt:      # made for another cell size: make them again
                 safe_delete_widget(w)
             prebuilt = None
-        for _row in range(MAX_ROWS):
-            grid_layout.setRowMinimumHeight(_row, cell_size())
-            grid_layout.setRowStretch(_row, 1)
-        for _col in range(MAX_COLS):
-            grid_layout.setColumnMinimumWidth(_col, cell_size())
-            grid_layout.setColumnStretch(_col, 1)
+        # rows / columns of a larger grid chosen before: no room, no share of the height / width
+        for _row in range(max(MAX_ROWS, grid_layout.rowCount())):
+            grid_layout.setRowMinimumHeight(_row, cell_size() if _row < MAX_ROWS else 0)
+            grid_layout.setRowStretch(_row, 1 if _row < MAX_ROWS else 0)
+        for _col in range(max(MAX_COLS, grid_layout.columnCount())):
+            grid_layout.setColumnMinimumWidth(_col, cell_size() if _col < MAX_COLS else 0)
+            grid_layout.setColumnStretch(_col, 1 if _col < MAX_COLS else 0)
         m = grid_layout.contentsMargins()
         top_m, bot_m = m.top(), m.bottom()
         side_l, side_r = self.main_content.side_margins      # the grid spans the window: its own margins
@@ -5024,17 +5643,33 @@ class LaunchpadWindow(QWidget):
         else:
             # 正常模式
             m = grid_layout.contentsMargins()
-            grid_layout.setContentsMargins(side_l, m.top(), side_r, m.bottom())
-            # a fixed gap: the system's own (-1) depends on what kind of button is next to which, so
-            # the columns sat up to 3 points differently from page to page — seen now that a page
-            # slides in and stays
-            grid_layout.setHorizontalSpacing(10)
+            # what the icons leave free is shared equally between the columns and at both ends (as the
+            # layout itself did with a gap of 10), worked out here to the point: the layout gave the odd
+            # points to the last columns (up to 6 off centre with 12 columns). A fixed gap, not the
+            # system's own (-1): that one depends on what kind of button is next to which, so the columns
+            # sat up to 3 points differently from page to page — seen now that a page slides in and stays
+            cell = cell_size()
+            free = max(0, avail_w - MAX_COLS * cell - (MAX_COLS - 1) * 10)
+            end_gap = free // (MAX_COLS + 1)
+            hgap = 10 + end_gap
+            spare = max(0, avail_w - MAX_COLS * cell - (MAX_COLS - 1) * hgap - 2 * end_gap)
+            grid_layout.setContentsMargins(side_l + end_gap + spare // 2, m.top(),
+                                           side_r + end_gap + spare - spare // 2, m.bottom())
+            grid_layout.setHorizontalSpacing(hgap)
 
         # 摆放按钮（不足的格子补空白按钮）
         buttons = prebuilt if prebuilt else self._make_page_buttons(page_items)
         for idx, btn in enumerate(buttons):
             row, col = divmod(idx, MAX_COLS)
             grid_layout.addWidget(btn, row, col)
+        if not self.isVisible():
+            # laid out while hidden (the background fitting): the buttons take their places now, not at
+            # the opening (a new child counts as hidden for the layout until it is shown; shown under a
+            # hidden window = comes up with it)
+            for btn in buttons:
+                btn.show()
+            grid_layout.invalidate()
+            grid_layout.activate()
 
         # 指示器数量
         if is_searching:
@@ -5302,8 +5937,9 @@ class LaunchpadWindow(QWidget):
         where it stood and fades away."""
         if rect is None:
             return None
-        w, h = int(rect.width() * 0.7), int(rect.height() * 0.7)
-        end = QRect(rect.center().x() - w // 2, rect.center().y() - h // 2, w, h)
+        # 70 %, the same amount off every side (an odd difference left it a point off centre at small icons)
+        dw, dh = int(round(rect.width() * 0.15)), int(round(rect.height() * 0.15))
+        end = rect.adjusted(dw, dh, -dw, -dh)
         return self._fly_icon({'icon': icon}, rect, end, fade=True, duration=VANISH_MS)
 
     def _fly_icon(self, app_info, start, end, fade, side=0, duration=None):
@@ -5924,7 +6560,7 @@ class LaunchpadWindow(QWidget):
             return
         for btn in btns:
             btn.icon_label.setStyleSheet("")
-        apps_per_row = 7
+        apps_per_row = GRID_COLS
         if self.focus_index == -1:
             self.focus_index = 0
         else:
@@ -5946,7 +6582,7 @@ class LaunchpadWindow(QWidget):
             return
         for btn in btns:
             btn.icon_label.setStyleSheet("")
-        apps_per_row = 7
+        apps_per_row = GRID_COLS
         if self.focus_index == -1:
             self.focus_index = 0
         else:
@@ -6201,12 +6837,137 @@ class LaunchpadWindow(QWidget):
 
     def show_main_window(self):
         if not self.isVisible():
+            if sys.platform == 'darwin' and not dock_icon_shown():
+                # no Dock icon (the Dock shell woke it): it comes to the front by itself — that keeps the person
+                # on the full-screen Space they are on (a click on a Dock icon of an app takes them to the
+                # ordinary desktop: tried 2026-11-29 on the real screen, whatever the windows are)
+                try:
+                    NSApp.activateIgnoringOtherApps_(True)
+                except Exception:
+                    pass
             self.showNormal()
             self.raise_()
             self.activateWindow()
 
+    def toggle_from_dock(self):
+        """The Dock shell (or a second start) asked: open the launcher; when it is up, close it (as a click on
+        the Dock icon did)."""
+        if self.isVisible():
+            self.close_main_window()
+        else:
+            self.show_main_window()
+
+    def _install_menu_bar_icon(self):
+        """The menus Actions / Info / Language in a menu-bar icon (system menus, as Tomato's / Strawberry's)."""
+        try:
+            glass_kit.install_tray_click_guard()        # macOS 27: Qt's status item click must not crash
+            icon = self.menu_bar_icon_picture(read_menu_bar_icon_style())
+            menu = QMenu(self)
+            for sub in (self.menu, self.about_menu, self.lang_menu):
+                self.menu_bar.removeAction(sub.menuAction())    # one place only (a system menu has one parent)
+                menu.addMenu(sub)
+            # no Dock icon and no app menu any more: quitting is here
+            menu.addSeparator()
+            menu.addAction(self.tr("Quit Raspberry"), QApplication.instance().quit)
+            self.menu_bar_icon = QSystemTrayIcon(icon, self)
+            self.menu_bar_icon.setToolTip('Raspberry')
+            self.menu_bar_icon.setContextMenu(menu)
+            self._menu_bar_icon_menu = menu
+            self.menu_bar_icon.show()
+        except Exception:
+            logging.exception('The menu-bar icon could not be set up')
+
+    def menu_bar_icon_picture(self, style) -> QIcon:
+        if style == 'mono':
+            icon = QIcon(raspberry_ui.menu_bar_glyph())
+            icon.setIsMask(True)            # a template: white on a dark menu bar, black on a light one
+            return icon
+        # Ryan's own picture (2026-11-29: "我希望他可以被当成是…Raspberry 在 menubar 里面的这个图标"): in colour, as
+        # Strawberry's / Watermelon's menu-bar icons (their .icns straight to Qt, which picks the size)
+        return QIcon(BasePath + 'Raspberry_menu.icns')
+
+    def _tick_menu_bar_icon_style(self, style):
+        for name, act in self.menu_bar_icon_style_actions.items():
+            act.setChecked(name == style)
+
+    def set_menu_bar_icon_style(self, style):
+        """Actions › Menu-bar icon: Colourful / Black and white — at once, and kept for the next start."""
+        if style not in MENU_BAR_ICON_STYLES:
+            return
+        write_menu_bar_icon_style(style)
+        self._tick_menu_bar_icon_style(style)       # also when the ticked one was chosen again
+        if self.menu_bar_icon is not None:
+            self.menu_bar_icon.setIcon(self.menu_bar_icon_picture(style))
+
+    def _apply_dock_icon_style(self, style):
+        for name, act in self.dock_icon_style_actions.items():
+            act.setChecked(name == style)
+        set_own_dock_icon(style)
+        tell_dock_tile(style)
+
+    def set_dock_icon_style(self, style, notice=True):
+        """Actions › Dock icon: Classic / Glass — at once, and kept. The Dock shell's icon changes only once macOS
+        has loaded the Dock tile plug-in: if it does not answer, the person is told the one step (once loaded,
+        every later switch shows at once)."""
+        if style not in DOCK_ICON_STYLES:
+            return
+        write_dock_icon_style(style)
+        self._apply_dock_icon_style(style)          # also ticks it again when the ticked one was chosen
+        if notice:
+            self._ask_dock_tile()
+
+    def _ask_dock_tile(self):
+        if dock_shell_bundle() is None:             # from VS Code: no Dock shell, nothing to load
+            return
+        try:
+            center = NSDistributedNotificationCenter.defaultCenter()
+            if self._dock_tile_listener is None:
+                self._dock_tile_listener = _DockTileAnswer.alloc().init()
+                center.addObserver_selector_name_object_suspensionBehavior_(
+                    self._dock_tile_listener, 'heard:', DOCK_TILE_CHANNEL + '.dockTile.pong', None, 4)  # deliver at once
+            del DOCK_TILE_HEARD[:]
+            center.postNotificationName_object_userInfo_deliverImmediately_(DOCK_TILE_CHANNEL + '.dockTile.ping', None, None, True)
+        except Exception:
+            logging.exception('Asking the Dock tile plug-in failed')
+            return
+        QTimer.singleShot(DOCK_TILE_ANSWER_MS, self._dock_tile_answered)
+
+    def _dock_tile_answered(self):
+        if DOCK_TILE_HEARD:
+            return
+        CustomMessageBox(self.tr(
+            "One more step for the Dock icon\n"
+            "To show the new icon on Raspberry in the Dock, do one of these once:\n"
+            "• Drag Raspberry out of the Dock until “Remove” appears, then drag it back in from the Applications folder.\n"
+            "• Or log out and log back in (restarting the Mac also works).\n"
+            "After that, every switch changes the Dock icon at once."), parent=self, buttons=(self.tr("OK"),)).exec()
+
+    def _tick_auto_add_to_dock(self):
+        usable = self._show_on_all_spaces and dock_keep_bundle() is not None
+        self.auto_add_to_dock_action.setEnabled(usable)
+        self.auto_add_to_dock_action.setChecked(read_auto_add_to_dock())
+
+    def set_auto_add_to_dock(self, on):
+        """Actions › Add to Dock automatically. Switched on: also done now if Raspberry is not in the Dock.
+        Switched off: Raspberry stays where it is; taken out of the Dock by hand, it is no longer put back."""
+        write_auto_add_to_dock(bool(on))
+        self._tick_auto_add_to_dock()
+        if on:
+            self._add_to_dock_if_missing()
+
+    def _add_to_dock_if_missing(self) -> bool:
+        """Raspberry.app not in the Dock (and the switch on) → put there, the Dock restarted once. Nothing is asked."""
+        bundle = dock_keep_bundle() if self._show_on_all_spaces else None
+        if bundle is None or not read_auto_add_to_dock() or dock_has(bundle):
+            return False
+        return add_to_dock(bundle)
+
     def showEvent(self, event):
         super().showEvent(event)
+        if not self._dock_checked_this_start:       # the first opening of this start
+            self._dock_checked_this_start = True
+            QTimer.singleShot(800, self._add_to_dock_if_missing)
+        self._fitting_at_show = True        # nothing glides while the opening lays itself out
         self.apply_show_on_all_spaces()     # before the window is put on the screen
         # the Dock: unless it is kept showing, this window hides it in a moment (hide_dock below) → no
         # room is kept for it; then the real state is read again once the Dock has settled
@@ -6218,7 +6979,26 @@ class LaunchpadWindow(QWidget):
         for _delay in (350, 900, 1800):
             QTimer.singleShot(_delay, self._recheck_dock)
         _size_before = self.size()
+        self._fitting_at_show = True       # resizeEvent: this opening fits everything itself
         rendered = self.adapt_to_screen()  # 每次 show 都刷新几何
+        # on the Space the person is looking at — not taking them to the one it was left on (Ryan 2026-11-29:
+        # 「普通桌面就普通打开，全屏界面就全屏打开」); the strip over the menu bar comes up with it, the same
+        # 2026-12-03 (Ryan: 「主界面打开显示不出来…顶部…这个遮盖是已经出来的，但是下面这个最主要的部分，它根本就出不来」):
+        # hidden for a day, the system had taken the launcher off EVERY Space — shown, it was not drawn. That
+        # state is now told apart from "never shown": the window then comes up without its "every Space" marks
+        # (a plain window, which the system places) and is marked again as soon as it is up; 0.4 s later it is
+        # looked at once more (see raspberry_ui / the family's app_desktop)
+        if self._show_on_all_spaces:
+            screen_now = getattr(self, '_open_screen', None)
+            placed = raspberry_ui.ensure_on_current_space(self._native_ns_window(), screen_now, 'Launcher')
+            cover = getattr(self, 'menu_bar_cover', None)
+            strip = ''
+            if cover is not None and cover.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+                strip = raspberry_ui.ensure_on_current_space(raspberry_ui.widget_ns_window(cover), screen_now, 'Menu bar strip')
+            if placed == 'lost':
+                QTimer.singleShot(0, self.apply_show_on_all_spaces)     # its marks: on again as soon as it is up
+            lost = tuple(label for label, state in (('Launcher', placed), ('Menu bar strip', strip)) if state == 'lost')
+            QTimer.singleShot(400, lambda screen=screen_now, lost=lost: self._check_spaces_after_opening(screen, lost))
         # the Stage Manager mark: with the marks from the start it is already on (mark_windows_at_birth);
         # touching the window's marks now, with the Dock icon there, would take the launcher off other
         # apps' full-screen Spaces (tried on the real screen 2026-11-26: only the normal desktop was left)
@@ -6226,12 +7006,19 @@ class LaunchpadWindow(QWidget):
             raspberry_ui.keep_out_of_stage_manager(self)
         # … and once it is up: still covering the screen it was put on? (put back once, nothing is fought over)
         self._show_serial = getattr(self, '_show_serial', 0) + 1
+        self._prefit_timer.stop()
+        # laid out in the background for exactly this (the screen changed while hidden): nothing to redo
+        _ready = self._prefit_token is not None and self._prefit_token == self._layout_token()
+        self._prefit_token = None
         QTimer.singleShot(self.SHOW_LANDING_CHECK_MS, lambda serial=self._show_serial, wanted=QRect(self.geometry()): self._check_show_landing(serial, wanted))
         self.backdrop.prepare(self.geometry())  # this screen's clean wallpaper, blurred
+        self._laid_out_for = QRect(self.geometry())     # what _follow_screen_size compares with
+        self._fitting_at_show = False
         self.menu_bar_cover.start()             # over the menu bar until this window is hidden
-        if not rendered:
+        if not rendered and not _ready:
             self.display_apps(self.filtered_apps, self.current_page)
-        if self.size() != _size_before:
+        if self.size() != _size_before or getattr(self, '_group_refit_pending', False):
+            self._group_refit_pending = False
             # the screen has another size than at the last opening and a group was left open: it is
             # fitted here, before the window is on the screen (it used to be queued → the old look showed)
             self._refit_open_group()
@@ -6676,38 +7463,18 @@ class LaunchpadWindow(QWidget):
             self._saved_pages = {self._order_id(typ, obj): obj['_page'] for typ, obj in self.main_order
                                  if isinstance(obj.get('_page'), int)}
             try:
-                with open(PAGES_FILE, "w", encoding="utf-8") as f:
-                    json.dump(self._saved_pages, f, ensure_ascii=False)
+                app_desktop.write_json_atomic(PAGES_FILE, self._saved_pages, indent=None)
             except Exception:
                 pass
 
     def login_start(self):
-        plist_filename = 'com.ryanthehito.raspberry.plist'
-        if self.action10.isChecked():
-            try:
-                launch_agents_dir = Path.home() / "Library" / "LaunchAgents"
-                launch_agents_dir.mkdir(parents=True, exist_ok=True)
-                plist_source_path = BasePath + plist_filename
-                destination = launch_agents_dir / plist_filename
-                shutil.copy2(plist_source_path, destination)
-                # 设置权限确保 macOS 能读
-                os.chmod(destination, 0o644)
-            except Exception as e:
-                # 发生异常时打印错误信息
-                p = "程序发生异常: Autostart failed: " + str(e)
-                with open(BasePath + "Error.txt", 'a', encoding='utf-8') as f0:
-                    f0.write(p)
-        if not self.action10.isChecked():
-            try:
-                plist_path = Path.home() / "Library" / "LaunchAgents" / plist_filename
-                if plist_path.exists():
-                    # 删除文件
-                    os.remove(plist_path)
-            except Exception as e:
-                # 发生异常时打印错误信息
-                p = "程序发生异常: Removing autostart failed: " + str(e)
-                with open(BasePath + "Error.txt", 'a', encoding='utf-8') as f0:
-                    f0.write(p)
+        """Menu › Start on login (and the assistant tools): the LaunchAgent is written or removed
+        (app_desktop.LoginItem, the same in every app); the tick shows what is really there."""
+        try:
+            LOGIN_ITEM.set_enabled(self.action10.isChecked())
+        except Exception:
+            logging.exception('Start on login could not be switched %s.', 'on' if self.action10.isChecked() else 'off')
+        self.action10.setChecked(LOGIN_ITEM.is_enabled())
 
     def restart_app(self):
         time.sleep(3)
@@ -6838,8 +7605,7 @@ class LaunchpadWindow(QWidget):
                 with open(APP_PATHS_FILE, "r", encoding="utf-8") as f:
                     match_json_data = f.read()
                 result = self.yml_to_json(yml_data, match_json_data)
-                with open(GROUPS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(result, f, ensure_ascii=False, indent=2)
+                app_desktop.write_json_atomic(GROUPS_FILE, result)
                 self.reload_groups()
                 self.save_current_order()
                 if output:
@@ -6862,8 +7628,7 @@ class LaunchpadWindow(QWidget):
                     with open(APP_PATHS_FILE, "r", encoding="utf-8") as f:
                         match_json_data = f.read()
                     result = self.yml_to_json(yml_data, match_json_data)
-                    with open(GROUPS_FILE, "w", encoding="utf-8") as f:
-                        json.dump(result, f, ensure_ascii=False, indent=2)
+                    app_desktop.write_json_atomic(GROUPS_FILE, result)
                     self.reload_groups()
                     dlg = RestartMessageBox(self.tr("Executed successfully.\nRaspberry will restart."), parent=self,
                                             buttons=(self.tr("OK"), self.tr("Later")))
@@ -6876,8 +7641,7 @@ class LaunchpadWindow(QWidget):
                         with open(APP_PATHS_FILE, "r", encoding="utf-8") as f:
                             match_json_data = f.read()
                         result = self.yml_to_json(yml_data, match_json_data)
-                        with open(GROUPS_FILE, "w", encoding="utf-8") as f:
-                            json.dump(result, f, ensure_ascii=False, indent=2)
+                        app_desktop.write_json_atomic(GROUPS_FILE, result)
                         self.reload_groups()
                         dlg = RestartMessageBox(self.tr("Executed successfully. (Back to default mode)\nRaspberry will restart."),
                                                 parent=self,
@@ -6894,8 +7658,7 @@ class LaunchpadWindow(QWidget):
                 with open(APP_PATHS_FILE, "r", encoding="utf-8") as f:
                     match_json_data = f.read()
                 result = self.yml_to_json(yml_data, match_json_data)
-                with open(GROUPS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(result, f, ensure_ascii=False, indent=2)
+                app_desktop.write_json_atomic(GROUPS_FILE, result)
                 self.reload_groups()
                 dlg = RestartMessageBox(self.tr("Executed successfully.\nRaspberry will restart."), parent=self,
                                         buttons=(self.tr("OK"), self.tr("Later")))
@@ -6908,8 +7671,7 @@ class LaunchpadWindow(QWidget):
                     with open(APP_PATHS_FILE, "r", encoding="utf-8") as f:
                         match_json_data = f.read()
                     result = self.yml_to_json(yml_data, match_json_data)
-                    with open(GROUPS_FILE, "w", encoding="utf-8") as f:
-                        json.dump(result, f, ensure_ascii=False, indent=2)
+                    app_desktop.write_json_atomic(GROUPS_FILE, result)
                     self.reload_groups()
                     dlg = RestartMessageBox(
                         self.tr("Executed successfully. (Back to default mode)\nRaspberry will restart."),
@@ -7043,7 +7805,11 @@ class LaunchpadWindow(QWidget):
         """Take the screen the mouse is on. True = the icons were laid out here (never now: the
         caller does it)."""
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        geo: QRect = screen.geometry()
+        self._open_screen = screen                  # where it opens now (ensure_on_current_space)
+        self._last_screen_name = screen.name()      # where the next background fitting aims (_prefit_screen)
+        # the size the system has now: Qt's own can still be the old one for a moment after a resolution
+        # change, and opening at that size meant moving everything a moment later (Ryan 2026-11-28)
+        geo: QRect = raspberry_ui.system_screen_rect(screen)
         if geo != self.geometry():
             self.setGeometry(geo)
             self.main_content.setGeometry(self.rect())
@@ -7310,6 +8076,60 @@ class LaunchpadWindow(QWidget):
             self._settle_grid()
             self._animate_reflow(before)
 
+    # ── the grid's rows and columns (Ryan 2026-11-28: 「需要增加一个自定义行列数的功能」) ──
+    # A submenu of the Actions menu (system menus): columns 4–12, rows 3–8, the ones in use ticked,
+    # taken at once. A choice that does not fit this screen even with the smallest icons (CELL_MIN) is
+    # greyed out. Group panels take the same columns and at most the same rows.
+    def fill_grid_size_menu(self):
+        menu = self.grid_size_menu
+        menu.clear()
+        greyed = False
+        for cols in GRID_COLS_CHOICES:
+            act = menu.addAction(self.tr("{} columns").format(cols), lambda c=cols: self.apply_grid_size(c, GRID_ROWS))
+            act.setCheckable(True)
+            act.setChecked(cols == GRID_COLS)
+            fits = cols <= GRID_COLS or self.grid_fits(cols, GRID_ROWS)     # fewer: always (a grid too big
+            act.setEnabled(fits)                                             # for this screen can shrink)
+            greyed = greyed or not fits
+        menu.addSeparator()
+        for rows in GRID_ROWS_CHOICES:
+            act = menu.addAction(self.tr("{} rows").format(rows), lambda r=rows: self.apply_grid_size(GRID_COLS, r))
+            act.setCheckable(True)
+            act.setChecked(rows == GRID_ROWS)
+            fits = rows <= GRID_ROWS or self.grid_fits(GRID_COLS, rows)
+            act.setEnabled(fits)
+            greyed = greyed or not fits
+        if greyed:
+            menu.addSeparator()
+            menu.addAction(self.tr("Greyed out: does not fit this screen")).setEnabled(False)
+
+    def apply_grid_size(self, cols, rows) -> bool:
+        """The grid becomes cols × rows now (saved). With every page on its own and fewer places, what a
+        page cannot hold goes to the front of the next page; more places later do not merge pages
+        again. False = not changed (the same, not a choice, or does not fit this screen)."""
+        cols, rows = int(cols), int(rows)
+        if (cols, rows) == (GRID_COLS, GRID_ROWS) or cols not in GRID_COLS_CHOICES or rows not in GRID_ROWS_CHOICES:
+            return False
+        # larger than now in either way: only when it fits this screen; smaller is always taken (a grid
+        # chosen on a larger screen may not fit this one — going down step by step must stay possible)
+        if (cols > GRID_COLS or rows > GRID_ROWS) and not self.grid_fits(cols, rows):
+            return False
+        first_shown = self.page_start(self.current_page)
+        self._finish_reflow()
+        set_grid_size(cols, rows)
+        write_grid_size_setting(cols, rows)
+        self.items_per_page = cols * rows
+        self._prefit_token = None
+        self._normalise_pages()
+        self.current_page = max(0, min(self.page_of_index(first_shown), self.total_pages() - 1))
+        if self.pages_are_separate():
+            self.save_current_order()                 # the pages the icons were handed on to
+        self.fit_cells()
+        self.display_apps(self.filtered_apps, self.current_page)
+        if self.group_widget is not None:
+            self.refit_group_panel()
+        return True
+
     # ── "Show on all Spaces" (learnt from Broccoli's main window) ──
     def read_all_spaces_setting(self):
         try:
@@ -7335,13 +8155,29 @@ class LaunchpadWindow(QWidget):
         except Exception:
             return None
 
+    def _check_spaces_after_opening(self, screen, lost=()):
+        """Once it is up: every window of ours that shows with the launcher is on the Space being looked at?
+        Written down when not (the evidence of what the system had done to it); one that is on no Space at all
+        — nobody sees it — is put on the Space being looked at. `lost`: the windows that came up from "taken
+        off every Space" at this opening — how that ended is written down too."""
+        if not self.isVisible() or screen is None:
+            return
+        for label, widget in (('Launcher', self), ('Menu bar strip', getattr(self, 'menu_bar_cover', None))):
+            if widget is None or not widget.isVisible():
+                continue
+            result = raspberry_ui.check_on_current_space(raspberry_ui.widget_ns_window(widget), screen, label, expect_log=label in lost)
+            if result == 'repaired' and widget is not self:
+                widget._lift()          # (its level and its place at the very top, set again)
+
     def apply_show_on_all_spaces(self, enabled=None) -> bool:
         """On: the launcher is on every Space (it follows when you switch) and can open over another
         app's full-screen Space. Off: it stays on the Space it was opened on. Set on the NSWindow, so
         it is set again at every show."""
         if enabled is not None:
             self._show_on_all_spaces = bool(enabled)
-        return raspberry_ui.apply_space_behavior(self._native_ns_window(), self._show_on_all_spaces)
+        window = self._native_ns_window()
+        raspberry_ui.set_non_activating(window, self._show_on_all_spaces)    # a panel (see __init__)
+        return raspberry_ui.apply_space_behavior(window, self._show_on_all_spaces)
 
     def mark_windows_at_birth(self) -> bool:
         """At the start, while Raspberry has no Dock icon yet: the launcher and the windows that live as
@@ -7351,7 +8187,9 @@ class LaunchpadWindow(QWidget):
             return False
         done = self.apply_show_on_all_spaces()
         raspberry_ui.keep_out_of_stage_manager(self)     # now, not at each show (see showEvent)
-        for name in ('win_update', 'win_about', 'win_permission'):
+        # 2026-11-28: the strip over the menu bar too — it shows with the launcher, and when it was only on
+        # the ordinary desktop the system went back there as soon as it came up over a full-screen app
+        for name in ('win_update', 'win_about', 'win_permission', 'menu_bar_cover'):
             window = getattr(self, name, None)
             if window is not None:
                 window.winId()                    # its system window is made now
@@ -7362,6 +8200,7 @@ class LaunchpadWindow(QWidget):
     def toggle_show_on_all_spaces(self, checked=None):
         enabled = bool(self.all_spaces_action.isChecked())
         self.write_all_spaces_setting(enabled)
+        self.menu_bar_icon_style_menu.setEnabled(enabled)
         self.apply_show_on_all_spaces(enabled)
         raspberry_ui.set_all_spaces(enabled)      # the windows opened beside it follow
         # marks switched on while the Dock icon is there reach the other desktops, not full-screen
@@ -8069,6 +8908,28 @@ def _ut(text: str) -> str:
     return QCoreApplication.translate("WindowUpdate", text)
 
 
+def raspberry_notify(title: str, body: str = '', info: dict = None) -> bool:
+    """A system notification (app_desktop.Notifier, Broccoli's way; the same in every app). Never waits;
+    False when notifications are not set up (a test that loads this file, or no permission)."""
+    notifier = NOTIFIER
+    if notifier is None:
+        return False
+    return notifier.post(title, body, info)
+
+
+def raspberry_notification_clicked(info=None):
+    """A click on one of Raspberry's notifications: the update window for a new version, else the launcher."""
+    window = globals().get('win')
+    if window is None:
+        return
+    if (info or {}).get('kind') == 'update':
+        window.win_update.show()
+        window.win_update.raise_()
+        window.win_update.activateWindow()
+    else:
+        window.show_main_window()
+
+
 RASPBERRY_UPDATE_LATEST_API = 'https://api.github.com/repos/Ryan-the-hito/Raspberry/releases/latest'
 RASPBERRY_UPDATE_RELEASES_URL = 'https://github.com/Ryan-the-hito/Raspberry/releases'
 RASPBERRY_UPDATE_BUNDLE_ID = BUNDLE_ID
@@ -8099,22 +8960,36 @@ def raspberry_parse_version(text):
     return tuple(int(part) for part in match.groups()) if match else None
 
 
+def _bundle_info_id(bundle) -> str:
+    """CFBundleIdentifier of an .app ('' when it cannot be read)."""
+    try:
+        import plistlib
+        with open(os.path.join(str(bundle), 'Contents', 'Info.plist'), 'rb') as handle:
+            return str(plistlib.load(handle).get('CFBundleIdentifier') or '')
+    except Exception:
+        return ''
+
+
 def raspberry_is_newer_version(candidate, current) -> bool:
     newer, older = raspberry_parse_version(candidate), raspberry_parse_version(current)
     return bool(newer and older and newer > older)
 
 
 def raspberry_running_app_bundle():
-    """The .app bundle this process runs from (packaged builds only)."""
+    """The Raspberry.app the person installed (packaged builds only) — the OUTERMOST .app around this process.
+    Since 2026-11-29 the program runs as "Raspberry Agent.app" inside Raspberry.app/Contents/Helpers (no Dock
+    icon; the outer app is the small Dock shell that wakes it): an update swaps and reopens the outer app."""
     if not getattr(sys, 'frozen', False):
         return None
     try:
-        bundle = Path(sys.executable).resolve().parents[2]
+        path = Path(sys.executable).resolve()
     except Exception:
         return None
-    if bundle.suffix != '.app' or not (bundle / 'Contents' / 'Info.plist').is_file():
-        return None
-    return bundle
+    outermost = None
+    for parent in path.parents:
+        if parent.suffix == '.app' and (parent / 'Contents' / 'Info.plist').is_file():
+            outermost = parent
+    return outermost
 
 
 def raspberry_update_install_blocker(bundle) -> str:
@@ -8346,8 +9221,8 @@ def raspberry_stage_update(dmg_path: str, target, status=None) -> dict:
                     raise RaspberryUpdateError(_ut('The installer does not contain Raspberry.'))
                 # the copy sits next to the installed app until the swap: room for it first
                 need = _raspberry_tree_size(source) + RASPBERRY_UPDATE_SPARE_BYTES
-                free = shutil.disk_usage(str(staging_root)).free
-                if free < need:
+                free = app_desktop.free_bytes(str(staging_root))      # -1: cannot be told → no stop
+                if 0 <= free < need:
                     raise RaspberryUpdateError(
                         _ut('Not enough disk space: the update needs about {need} GB free ({free} GB now).').format(
                             need='%.1f' % (need / 1e9), free='%.1f' % (free / 1e9)))
@@ -8379,8 +9254,7 @@ def raspberry_stage_update(dmg_path: str, target, status=None) -> dict:
 def _raspberry_write_update_result(record: dict) -> None:
     try:
         os.makedirs(RASPBERRY_UPDATE_CACHE_DIR, exist_ok=True)
-        with open(RASPBERRY_UPDATE_RESULT_PATH, 'w', encoding='utf-8') as handle:
-            json.dump(record, handle, ensure_ascii=False)
+        app_desktop.write_json_atomic(RASPBERRY_UPDATE_RESULT_PATH, record, indent=None)
     except Exception:
         pass
 
@@ -8766,7 +9640,14 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
         if note and not self._install_busy:
             self._startup_note = ''
             self.install_status_lbl.setText(note)
-        if popup_when_ready and (ready or note) and not self.isVisible():
+        if popup_when_ready and ready:
+            # the check after the start found a newer version: a system notification (a click opens this window)
+            tag = str((info or {}).get('tag') or '') if isinstance(info, dict) else ''
+            raspberry_notify(_ut('A new version of Raspberry is out'), _ut('{tag} is ready!').format(tag=tag),
+                             {'kind': 'update', 'tag': tag})
+        # started at login: no window of its own — the notification says it
+        if (popup_when_ready and (ready or note) and not self.isVisible()
+                and (note or not app_desktop.started_at_login())):
             self.show()
 
     # ---- one-click install ----------------------------------------------------
@@ -9062,18 +9943,8 @@ for _glass_window_cls in (WindowAbout, CustomDialog, CustomDialog2, CustomDialog
 
 
 if __name__ == "__main__":
-    SINGLETON = "com.ryanthehito.raspberry.singleton"
-
-    def other_instance_running():
-        s = QLocalSocket()
-        s.connectToServer(SINGLETON)
-        ok = s.waitForConnected(100)
-        s.close()
-        return ok
-
-    if other_instance_running():
-        sys.exit(0)
-
+    # only one copy: checked at the very start (SINGLE_INSTANCE, above); a second one quits there after
+    # asking this one to open the launcher (listened for below)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
 
@@ -9083,6 +9954,12 @@ if __name__ == "__main__":
     else:
         lang = "system"  # 默认：跟随系统
     load_translation(app, lang)
+
+    # Start on login: an older version wrote a fixed /Applications path; it now opens the app where it is
+    LOGIN_ITEM.refresh()
+    # system notifications (a click: the update window, or the launcher)
+    NOTIFIER = app_desktop.Notifier('Raspberry', open_title=QCoreApplication.translate('Raspberry', 'Open'))
+    NOTIFIER.setup(on_click=raspberry_notification_clicked)
 
     # light / dark, live (style book 5.8)
     on_theme_changed(raspberry_ui.apply_raspberry_theme)
@@ -9094,11 +9971,33 @@ if __name__ == "__main__":
 
     # Dock delegate 必须在主线程入口设置
     if sys.platform == "darwin":
+        # Qt's own application delegate, which this one replaces: it is the one that answers Qt's menu items
+        # (they have no target: action "qt_itemFired:", checked with validateMenuItem:) whenever no Qt window is
+        # in front — the menu-bar icon's menu. Without it every item there was grey (Ryan's screenshot,
+        # 2026-11-29: "Quit Raspberry"), so this delegate hands those two on.
+        try:
+            qt_app_delegate = NSApp.delegate()
+        except AttributeError:          # NSApp is PyObjC's stand-in: no application behind it in offscreen tests
+            qt_app_delegate = None
+
+        def _hand_on_qt_menu_item(self, item):
+            # sent the way menus send it (performSelector: would read a result Qt's method does not give — crash)
+            if qt_app_delegate is not None:
+                NSApp.sendAction_to_from_('qt_itemFired:', qt_app_delegate, item)
+
         class _DockClickDelegate(NSObject):
+            # the name spelt out: PyObjC turns every "_" of a method name into ":" ("qt:itemFired:")
+            qt_itemFired_ = objc.selector(_hand_on_qt_menu_item, selector=b'qt_itemFired:', signature=b'v@:@')
+
+            def validateMenuItem_(self, item):
+                if qt_app_delegate is not None and qt_app_delegate.respondsToSelector_('validateMenuItem:'):
+                    return bool(qt_app_delegate.validateMenuItem_(item))
+                return bool(item.isEnabled())
+
             def applicationDidFinishLaunching_(self, notification):
                 # "Start on login" is a LaunchAgent that runs the program with "autostart": that start has
                 # no login mark, and AppKit then makes up an "open app" event itself (tried 2026-11-23)
-                launch['by_user'] = ('autostart' not in sys.argv[1:] and launched_by_user(
+                launch['by_user'] = (not app_desktop.started_at_login() and launched_by_user(
                     NSAppleEventManager.sharedAppleEventManager().currentAppleEvent()))
 
             def applicationWillTerminate_(self, notification):
@@ -9127,23 +10026,21 @@ if __name__ == "__main__":
         dock_delegate = _DockClickDelegate.alloc().init()
         NSApp.setDelegate_(dock_delegate)
 
-    # 索引提示窗口
+    # 索引提示窗口 (not at a start at login: then Raspberry opens no window — Ryan 2026-11-28, every app)
     indexing_dialog = IndexingDialog()
-    indexing_dialog.show()
-    app.processEvents()  # 保证窗口及时显示
+    if not app_desktop.started_at_login():
+        indexing_dialog.show()
+        app.processEvents()  # 保证窗口及时显示
 
     def bring_main_window_to_front():
-        pass
-        # if win is not None:
-        #     win.show_main_window()
-        # win.showNormal()  # 如果窗口被最小化
-        # win.raise_()  # 提到最前
-        # win.activateWindow()  # 获取焦点
+        """The Dock shell (a click on Raspberry's Dock icon, 2026-11-29) or a second copy (another copy of the
+        .app, `open -n`, the terminal): the launcher opens — or closes when it is up."""
+        if win is not None:
+            win.toggle_from_dock()
+        else:
+            launch['open_when_ready'] = True
 
-    _server = QLocalServer()
-    QLocalServer.removeServer(SINGLETON)
-    _server.listen(SINGLETON)
-    _server.newConnection.connect(lambda: bring_main_window_to_front())
+    SINGLE_INSTANCE.listen(bring_main_window_to_front)
 
     def on_index_finished(apps):
         indexing_dialog.close()
@@ -9153,19 +10050,23 @@ if __name__ == "__main__":
         win = LaunchpadWindow(apps)
         win.hide()
         win.mark_windows_at_birth()     # "Show on all Spaces": before the Dock icon is there
-        show_dock_icon()
+        glass_kit.install_dialog_placement(win)     # small dialogs open over the launcher, never at a corner
+        if not STARTED_WITHOUT_DOCK_ICON:           # "Show on all Spaces": never a Dock icon (the Dock shell wakes it)
+            show_dock_icon()
         QTimer.singleShot(600, lambda: announce_data_move(None))
         QTimer.singleShot(1500, lambda: start_assistant_tools(win))   # for an assistant app, if there is one
         # started by the user (Dock, Finder, Spotlight): open as soon as it is ready — not at login, and
         # not over the first-run notice, the data-moved notice, or the note of an update just installed
         # (the restart after an update is an ordinary start too) (Ryan 2026-11-22)
-        if (launch['by_user'] and not permission.isVisible() and not os.path.exists(MOVE_NOTICE_FILE)
+        if ((launch['by_user'] or launch.get('open_when_ready') or '--open' in sys.argv)
+                and not permission.isVisible() and not os.path.exists(MOVE_NOTICE_FILE)
                 and not getattr(win.win_update, '_startup_note', '')):
             QTimer.singleShot(0, win.show_main_window)
 
     index_worker = AppIndexWorker()
     index_worker.finished.connect(on_index_finished)
-    QTimer.singleShot(20000, show_dock_icon)    # never without an icon for long, whatever the indexing does
+    if not STARTED_WITHOUT_DOCK_ICON:
+        QTimer.singleShot(20000, show_dock_icon)    # never without an icon for long, whatever the indexing does
     index_worker.start()
     
     # one-click update: drop what the last update left. The version the user chose to install is swapped

@@ -31,6 +31,16 @@ SETTINGS = {
     'always_show_dock': ('show_dock_action', 'Keep the Dock showing while the launcher is open.'),
     'always_hide_dock': ('always_hide_dock_action', 'Keep the Dock hidden, also while the launcher is closed.'),
     'start_on_login': ('action10', 'Start Raspberry when you log in.'),
+    # Actions › Menu-bar icon (2026-11-29): two to choose from, given here as one switch
+    'colourful_menu_bar_icon': ('menu_bar_icon_colour_action', 'The menu-bar icon (there with Show on all Spaces on) is '
+                                'the colourful raspberry picture; off = black and white.'),
+    # Actions › Dock icon (2026-11-29): Classic / Glass, given here as one switch
+    'glass_dock_icon': ('dock_icon_glass_action', 'The Dock icon is the glass one (a raspberry in glass cubes); off = the '
+                        'classic one (nine raspberries).'),
+    # Actions › Add to Dock automatically (2026-11-30)
+    'auto_add_to_dock': ('auto_add_to_dock_action', 'With Show on all Spaces on, Raspberry puts itself into the Dock '
+                         'when it is not there (at the first opening after each start; the Dock restarts once). '
+                         'On unless switched off.'),
 }
 
 # these read files: they run on the service's thread and hand only the look into the window to the main thread
@@ -169,10 +179,14 @@ class _Tools:
 
     def get_settings(self, a):
         win = self.win
+        win._tick_auto_add_to_dock()
         return {'settings': {name: {'on': bool(getattr(win, action).isChecked()), 'what': what}
                              for name, (action, what) in SETTINGS.items()},
                 'launcher_is_open': bool(win.isVisible()), 'pages': win.total_pages(),
                 'flipping_speed': int(win.page_anim_speed),
+                'grid': {'columns': int(self.ns['GRID_COLS']), 'rows': int(self.ns['GRID_ROWS']),
+                         'places_per_page': int(win.items_per_page),
+                         'columns_choices': list(self.ns['GRID_COLS_CHOICES']), 'rows_choices': list(self.ns['GRID_ROWS_CHOICES'])},
                 'show_on_all_spaces': bool(win.all_spaces_action.isChecked()),
                 'note': 'show_on_all_spaces and the language can only be changed in the menus (they restart the launcher).',
                 'version': self.ns['VERSION']}
@@ -406,6 +420,19 @@ class _Tools:
         slider.setValue(value)                       # the menu's slider: it saves the value itself
         return {'flipping_speed': int(self.win.page_anim_speed)}
 
+    def update_grid_size(self, a):
+        win, ns = self.win, self.ns
+        cols = self._number(a.get('columns', ns['GRID_COLS']), 'columns')
+        rows = self._number(a.get('rows', ns['GRID_ROWS']), 'rows')
+        if cols not in ns['GRID_COLS_CHOICES'] or rows not in ns['GRID_ROWS_CHOICES']:
+            raise ToolError('columns must be %d–%d and rows %d–%d.' % (
+                ns['GRID_COLS_CHOICES'][0], ns['GRID_COLS_CHOICES'][-1], ns['GRID_ROWS_CHOICES'][0], ns['GRID_ROWS_CHOICES'][-1]))
+        if (cols, rows) != (ns['GRID_COLS'], ns['GRID_ROWS']) and not win.grid_fits(cols, rows):
+            raise ToolError('%d columns × %d rows do not fit this screen even with the smallest icons.' % (cols, rows))
+        win.apply_grid_size(cols, rows)
+        return {'columns': int(ns['GRID_COLS']), 'rows': int(ns['GRID_ROWS']), 'places_per_page': int(win.items_per_page),
+                'pages': win.total_pages()}
+
     def update_app_icon(self, a):
         app = self._app(a.get('app'))
         status, text = self.win.refresh_app_icon(app['path'])
@@ -567,9 +594,34 @@ class _Tools:
         if not isinstance(a.get('on'), bool):
             raise ToolError('"on" must be true or false.')
         action = getattr(self.win, SETTINGS[name][0])
-        if action.isChecked() != a['on']:
+        if name == 'colourful_menu_bar_icon':  # one of two: off = the other one (the menu's own function)
+            self.win.set_menu_bar_icon_style('colour' if a['on'] else 'mono')
+        elif name == 'glass_dock_icon':         # (no notice from here: the Dock step is said in the result)
+            self.win.set_dock_icon_style('glass' if a['on'] else 'classic', notice=False)
+            return {name: bool(action.isChecked()),
+                    'note': 'Raspberry in the Dock shows it once macOS has loaded its Dock icon: if it has not changed, '
+                            'take Raspberry out of the Dock and put it back once (or log out and in).'}
+        elif name == 'auto_add_to_dock':        # kept also while the menu item is greyed
+            self.win.set_auto_add_to_dock(a['on'])
+        elif action.isChecked() != a['on']:
             action.trigger()                    # the menu's own way
         return {name: bool(action.isChecked())}
+
+    # ---- Start on login (the same two tools in every app of the family, 2026-11-28)
+    def get_launch_at_login(self, a):
+        return {'enabled': bool(self.ns['LOGIN_ITEM'].is_enabled())}
+
+    def set_launch_at_login(self, a):
+        wanted = a.get('enabled')
+        if not isinstance(wanted, bool):
+            raise ToolError('"enabled" must be true or false.')
+        action = self.win.action10              # the menu's "Start on login": its own way, its tick kept right
+        action.setChecked(wanted)
+        self.win.login_start()
+        enabled = bool(self.ns['LOGIN_ITEM'].is_enabled())
+        if enabled != wanted:
+            raise ToolError('Start on login could not be switched %s (see the log).' % ('on' if wanted else 'off'))
+        return {'enabled': enabled}
 
     def create_backup(self, a):
         folder = self.win.write_backup()
@@ -621,6 +673,12 @@ class _Tools:
                                       'the value now).',
              obj({'value': {'type': 'integer', 'minimum': 5000, 'maximum': 10000}}, ['value']),
              self.update_flipping_speed, 'change'),
+            ('update_grid_size', 'Sets how many columns and rows of icons a page has (the menu\'s "Rows and columns"): '
+                                 'columns 4–12, rows 3–8 (see get_settings › grid). Group panels take the same columns. '
+                                 'A size that does not fit the screen even with the smallest icons is refused.',
+             obj({'columns': {'type': 'integer', 'minimum': 4, 'maximum': 12},
+                  'rows': {'type': 'integer', 'minimum': 3, 'maximum': 8}}),
+             self.update_grid_size, 'change'),
             ('update_app_icon', "Reads one app's icon again (after the app changed its icon) and shows the new one.",
              obj({'app': _APP}, ['app']), self.update_app_icon, 'change'),
             ('create_group', 'Makes a new group holding these apps (each app is taken out of the group it was in).',
@@ -644,6 +702,11 @@ class _Tools:
              obj({'app': _APP, 'group': _GROUP, 'page': {'type': 'integer'}}, ['page']), self.update_item_page, 'change'),
             ('update_setting', 'Switches one of Raspberry\'s settings on or off. Names: ' + ', '.join(SETTINGS) + '.',
              obj({'name': {'type': 'string', 'enum': list(SETTINGS)}, 'on': on}, ['name', 'on']), self.update_setting, 'change'),
+            ('get_launch_at_login', 'Whether Raspberry starts by itself when the user logs in (menu: Start on login). '
+                                    'Answer: {"enabled": true / false}.', obj(), self.get_launch_at_login, 'read'),
+            ('set_launch_at_login', 'Switches "Start on login" on or off, as the menu item does (at login Raspberry '
+                                    'starts quietly and opens no window).',
+             obj({'enabled': on}, ['enabled']), self.set_launch_at_login, 'change'),
             ('create_backup', 'Saves a backup of the groups, the order, the names and the icons.', obj(), self.create_backup, 'change'),
             ('update_rescan_apps', 'Looks for newly installed and removed apps now.', obj(), self.update_rescan_apps, 'change'),
             ('delete_app_to_trash', 'Moves the app itself to the Trash (uninstalls it). Ask the person first; '

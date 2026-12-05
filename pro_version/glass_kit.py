@@ -1,10 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Liquid Glass kit for Raspberry — Tomato's glass_kit.py as of 2026-11-16 (= Broccoli snapshot 418),
-copied unchanged except the translation context below ("Raspberry:").
+"""Liquid Glass kit shared by Broccoli, Watermelon, Tomato, Strawberry and Raspberry.
+
+Master copy: shared/glass_kit.py. Every app carries an identical copy (shared/check_copies.py checks it);
+a fix goes into the master and from there into every app (Ryan 2026-11-28: "解决一个问题，其他几个也要
+解决问题"). Made from Watermelon's copy (= Broccoli snapshot 418 + Raspberry's fixes for menus whose owner
+was rebuilt, the mouse state after a system menu, alerts on all Spaces + Watermelon's glass gate marked on
+the widget) and Broccoli's own later fixes (a nested glass refreshed at once, 11-14; the window size kept
+when Qt rebuilds the native window for a web view).
+Each app calls set_translation_context('<App>') right after importing it.
 
 UI STYLE BOOK: /Users/ryanshen/Documents/A-workingfilewithp3.11/UI_STYLEBOOK_macOS27.md
-The style book (section 8) says new apps copy Broccoli's functions instead of rewriting them,
-so the blocks below are Broccoli's own code, verbatim except where marked "Strawberry:".
 Import this module AFTER the QApplication exists (and after the new-design declaration).
 """
 import sys
@@ -19,6 +24,7 @@ import threading
 import functools
 import atexit
 from ctypes import c_void_p
+import numpy as np   # the soft shadow (_fitted_shadow_image), Broccoli 574
 from PyQt6.QtWidgets import (QApplication, QDialog, QGraphicsDropShadowEffect, QGraphicsScene, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit, QProxyStyle, QPushButton, QSizePolicy, QStyle, QTextEdit, QVBoxLayout, QWidget, QWidgetAction)
 from PyQt6.QtCore import (QCoreApplication, QEvent, QObject, QPoint, QPointF, QRect, QRectF, QSize, QTimer, Qt, pyqtSignal)
 from PyQt6.QtGui import (QAction, QBrush, QColor, QCursor, QFont, QGuiApplication, QIcon, QImage, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPalette, QPen, QPixmap, QRegion)
@@ -58,9 +64,18 @@ BAR_ACCESSORY_SMOOTH_RADIUS = 36
 EDITOR_CARD_SMOOTH_RADIUS = 36
 
 
+_TR_CONTEXT = ['']
+
+
+def set_translation_context(name: str):
+    """Each app says once, right after importing this module, which context its .ts files use for these
+    strings ('Broccoli', 'Watermelon', 'Tomato', 'Strawberry', 'Raspberry')."""
+    _TR_CONTEXT[0] = str(name or '')
+
+
 def _tr(text: str) -> str:
-    """Raspberry: translate a UI string via the installed Qt translator (context 'Raspberry')."""
-    return QCoreApplication.translate('Raspberry', text)
+    """Translate a UI string via the installed Qt translator, in the app's own context."""
+    return QCoreApplication.translate(_TR_CONTEXT[0] or QCoreApplication.applicationName() or 'App', text)
 
 # ---- Broccoli 418 lines 620-831 ----
 
@@ -789,8 +804,10 @@ class NativeTextContextMenus(QObject):
         try:
             owner = default_text_menu_owner(obj)
             if owner is None:
-                return False
-            if isinstance(owner, QTextEdit):
+                # 2026-11-27：数字 / 日期框、可输入的下拉框、能选字的标签、显示动作的控件
+                # 也是 Qt 在 C++ 里自己建菜单弹出，同样拿过来变成系统菜单。
+                menu = standard_widget_menu(obj)
+            elif isinstance(owner, QTextEdit):
                 # 文档坐标（链接上右键时多出“复制链接地址”）= 显示区坐标 + 滚动距离。
                 viewport_pos = event.pos() if obj is not owner else owner.viewport().mapFrom(owner, event.pos())
                 menu = owner.createStandardContextMenu(viewport_pos + QPoint(
@@ -845,6 +862,146 @@ def use_native_web_context_menu(view):
 
     view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
     view.customContextMenuRequested.connect(show)
+
+
+# ── 2026-11-27 剩下的右键也一律系统菜单 ─────────────────────────────────────────
+# Ryan 在 Watermelon 左边预览上右键，出来的是 Qt 自己的 Back / Forward / Reload / Save page /
+# View page source。之前只接管了"文字框"和"手动接过的网页视图"；用真右键事件（Qt 层，不动真鼠标）
+# 把每类控件试了一遍，下面这些还是 Qt 自己画的菜单，这里统一接管：
+#   · 网页视图：QtWebEngine 直接调用 contextMenuEvent（不经过事件），应用层过滤器看不到 →
+#     改 QWebEngineView 类本身，所有没自己菜单的网页视图都走系统菜单（以后新建的也是）。
+#   · 数字框 / 日期框、可输入的下拉框、能选字的标签、显示动作（ActionsContextMenu）的控件 →
+#     standard_widget_menu 建同样的菜单项，上面的过滤器 exec 成系统菜单。
+#   · 只用来显示排好的页面的网页视图（笔记预览、Markdown 预览）→ use_native_preview_context_menu：
+#     复制 / 复制链接 / 全选，跟只读文字框一样；不要 后退 / 刷新 / 查看网页源代码。
+
+def _has_own_context_menu(widget) -> bool:
+    """A class of ours that handles contextMenuEvent itself keeps its own menu."""
+    for cls in type(widget).__mro__:
+        if cls.__module__.startswith('PyQt6'):
+            return False
+        if 'contextMenuEvent' in cls.__dict__:
+            return True
+    return False
+
+
+def _label_plain_length(label) -> int:
+    from PyQt6.QtGui import QTextDocument
+    doc = QTextDocument()
+    text = label.text()
+    if label.textFormat() == Qt.TextFormat.RichText or (
+            label.textFormat() == Qt.TextFormat.AutoText and Qt.mightBeRichText(text)):
+        doc.setHtml(text)
+    else:
+        doc.setPlainText(text)
+    return max(0, doc.characterCount() - 1)
+
+
+def standard_widget_menu(obj):
+    """Qt's own right-click menu of the widgets that build it inside C++ (so it never passed
+    menu.exec()): number / date boxes, editable drop-downs, labels whose text can be selected,
+    widgets showing their actions. The same items, built here, so they open as a system menu.
+    The item texts are Qt's own (same translation as Qt's menu). None = not one of these."""
+    if not isinstance(obj, QWidget) or _has_own_context_menu(obj):
+        return None
+    widgets = sys.modules['PyQt6.QtWidgets']
+    policy = obj.contextMenuPolicy()
+    if policy == Qt.ContextMenuPolicy.ActionsContextMenu:
+        if any(cls.__name__ == 'QWebEngineView' for cls in type(obj).__mro__):
+            return None     # a web page asks for its menu itself: use_native_preview_context_menu
+        actions = [a for a in obj.actions() if a.isVisible()]
+        if not actions:
+            return None
+        menu = QMenu(obj)
+        menu.addActions(actions)
+        return menu
+    if policy != Qt.ContextMenuPolicy.DefaultContextMenu:
+        return None
+    if isinstance(obj, widgets.QAbstractSpinBox):
+        edit = obj.findChild(QLineEdit)
+        menu = edit.createStandardContextMenu() if edit is not None else None
+        if menu is None:
+            return None
+        flags = widgets.QAbstractSpinBox.StepEnabledFlag
+        try:
+            enabled = obj.stepEnabled()
+        except Exception:
+            enabled = flags.StepUpEnabled | flags.StepDownEnabled
+        menu.addSeparator()
+        up = menu.addAction(QCoreApplication.translate('QAbstractSpinBox', '&Step up'))
+        up.setEnabled(bool(enabled & flags.StepUpEnabled))
+        up.triggered.connect(lambda _=False, box=obj: box.stepBy(1))
+        down = menu.addAction(QCoreApplication.translate('QAbstractSpinBox', 'Step &down'))
+        down.setEnabled(bool(enabled & flags.StepDownEnabled))
+        down.triggered.connect(lambda _=False, box=obj: box.stepBy(-1))
+        return menu
+    if isinstance(obj, widgets.QComboBox):
+        edit = obj.lineEdit() if obj.isEditable() else None
+        return edit.createStandardContextMenu() if edit is not None else None
+    if isinstance(obj, QLabel):
+        if not (obj.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse):
+            return None
+        menu = QMenu(obj)
+        copy = menu.addAction(QCoreApplication.translate('QWidgetTextControl', '&Copy'))
+        copy.setEnabled(obj.hasSelectedText())
+        copy.triggered.connect(lambda _=False, label=obj: QApplication.clipboard().setText(label.selectedText()))
+        menu.addSeparator()
+        select_all = menu.addAction(QCoreApplication.translate('QWidgetTextControl', 'Select All'))
+        select_all.triggered.connect(lambda _=False, label=obj: label.setSelection(0, _label_plain_length(label)))
+        return menu
+    return None
+
+
+def use_native_preview_context_menu(view):
+    """A web view that only shows a rendered page (notes / Markdown preview): Copy, Copy Link,
+    Select All as a system menu, like a read-only text box. No Back / Reload / View page source.
+    The item texts are QtWebEngine's own."""
+    def show(pos, v=view):
+        try:
+            page = v.page()
+            request = v.lastContextMenuRequest()
+            web = sys.modules['PyQt6.QtWebEngineCore'].QWebEnginePage.WebAction
+        except (RuntimeError, KeyError, AttributeError):
+            return
+        menu = QMenu(v)
+        copy = menu.addAction(page.action(web.Copy).text())
+        copy.setEnabled(bool(request is not None and request.selectedText()))
+        copy.triggered.connect(lambda _=False, p=page: p.triggerAction(web.Copy))
+        if request is not None and request.linkUrl().isValid() and not request.linkUrl().isEmpty():
+            link = menu.addAction(page.action(web.CopyLinkToClipboard).text())
+            link.triggered.connect(lambda _=False, p=page: p.triggerAction(web.CopyLinkToClipboard))
+        menu.addSeparator()
+        select_all = menu.addAction(page.action(web.SelectAll).text())
+        select_all.triggered.connect(lambda _=False, p=page: p.triggerAction(web.SelectAll))
+        style_broccoli_context_menu(menu)
+        try:
+            menu.exec(v.mapToGlobal(pos))
+        finally:
+            menu.deleteLater()
+
+    view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+    view.customContextMenuRequested.connect(show)
+
+
+def _web_view_context_menu_event(self, event):
+    """Every web view without a menu of its own: its standard menu as a system menu."""
+    try:
+        menu = self.createStandardContextMenu()
+    except RuntimeError:
+        return
+    if menu is None:
+        return
+    style_broccoli_context_menu(menu)
+    try:
+        menu.exec(event.globalPos())
+    finally:
+        menu.deleteLater()
+
+
+# QtWebEngineWidgets is imported before the QApplication exists in every app that uses it, so it
+# is already loaded here; an app without web views does not load it for this.
+if sys.modules.get('PyQt6.QtWebEngineWidgets') is not None:
+    sys.modules['PyQt6.QtWebEngineWidgets'].QWebEngineView.contextMenuEvent = _web_view_context_menu_event
 
 
 # ── 液态玻璃（macOS 26+ NSGlassEffectView，2026-10-19）────────────────────────
@@ -998,44 +1155,52 @@ def _fitted_shadow_image(radius: float, pad: float, color: QColor, blur: float, 
         reach = max(1.0, pad - abs(dy))
         half = size / 2.0 - pad                       # the card's half size (a square: 9-slice)
         r = max(0.0, min(radius, half))
-        data = bytearray(pixels * pixels * 4)
+        # all pixels at once (2026-11-28, Ryan: the translation pop-up's circles came out jerkily — they grow
+        # from 2 × 2, every frame a new radius, and this picture was worked out pixel by pixel in Python:
+        # 9–110 ms each; now 0.3–4 ms, the same bytes)
+        coords = (np.arange(pixels, dtype=np.float64) + 0.5) / scale
+        xs, ys = coords[None, :], coords[:, None]
 
-        def rounded_distance(x, y, cy):
-            qx = abs(x - size / 2.0) - (half - r)
-            qy = abs(y - cy) - (half - r)
-            outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
-            return outside + min(max(qx, qy), 0.0) - r
+        def rounded_distance(cy):
+            qx = np.abs(xs - size / 2.0) - (half - r)
+            qy = np.abs(ys - cy) - (half - r)
+            outside = np.hypot(np.maximum(qx, 0.0), np.maximum(qy, 0.0))
+            return outside + np.minimum(np.maximum(qx, qy), 0.0) - r
 
-        for py in range(pixels):
-            y = (py + 0.5) / scale
-            for px in range(pixels):
-                x = (px + 0.5) / scale
-                card = rounded_distance(x, y, size / 2.0)
-                if card <= 0.0 or card >= reach:
-                    continue
-                source = rounded_distance(x, y, size / 2.0 + dy)
-                coverage = 0.5 * math.erfc(source / (sigma * math.sqrt(2.0)))
-                window = (1.0 - (card / reach) ** 2) ** 2
-                alpha = base_alpha * coverage * window
-                if alpha <= 0.0:
-                    continue
-                a = min(255, int(round(alpha * 255)))
-                index = (py * pixels + px) * 4
-                data[index] = int(color.blue() * a / 255)
-                data[index + 1] = int(color.green() * a / 255)
-                data[index + 2] = int(color.red() * a / 255)
-                data[index + 3] = a
-        image = QImage(bytes(data), pixels, pixels, pixels * 4, QImage.Format.Format_ARGB32_Premultiplied)
-        buffer = QBuffer()
-        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-        image.save(buffer, 'PNG')
-        payload = bytes(buffer.data())
-        ns_data = AppKit.NSData.dataWithBytes_length_(payload, len(payload))
-        rep_ = AppKit.NSBitmapImageRep.imageRepWithData_(ns_data)
-        result = (rep_.CGImage(), size) if rep_ is not None else (None, 0)
+        card = rounded_distance(size / 2.0)
+        source = rounded_distance(size / 2.0 + dy)
+        z = source / (sigma * math.sqrt(2.0))
+        t = 1.0 / (1.0 + 0.3275911 * np.abs(z))       # erfc (Abramowitz & Stegun 7.1.26, error < 2e-7)
+        tail = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429)))) \
+            * np.exp(-z * z)
+        coverage = 0.5 * np.where(z >= 0.0, tail, 2.0 - tail)
+        window = (1.0 - (card / reach) ** 2) ** 2
+        alpha = np.where((card > 0.0) & (card < reach), base_alpha * coverage * window, 0.0)
+        a = np.minimum(255, np.rint(np.maximum(alpha, 0.0) * 255.0)).astype(np.int64)
+        pixels_bgra = np.zeros((pixels, pixels, 4), dtype=np.uint8)
+        pixels_bgra[..., 0] = color.blue() * a // 255
+        pixels_bgra[..., 1] = color.green() * a // 255
+        pixels_bgra[..., 2] = color.red() * a // 255
+        pixels_bgra[..., 3] = a
+        data = pixels_bgra.tobytes()
+        image = QImage(data, pixels, pixels, pixels * 4, QImage.Format.Format_ARGB32_Premultiplied)
+        direct = _qimage_to_layer_contents(image, scale)        # its pixels as they are (no PNG round trip)
+        if direct is not None:
+            result = (direct, size)
+        else:
+            buffer = QBuffer()
+            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+            image.save(buffer, 'PNG')
+            payload = bytes(buffer.data())
+            ns_data = AppKit.NSData.dataWithBytes_length_(payload, len(payload))
+            rep_ = AppKit.NSBitmapImageRep.imageRepWithData_(ns_data)
+            result = (rep_.CGImage(), size) if rep_ is not None else (None, 0)
     except Exception:
         logging.exception('Drawing a fitted soft shadow failed.')
         result = (None, 0)
+    # (a growing circle asks for a new radius every frame: the oldest pictures go, not kept for ever)
+    while len(_FITTED_SHADOW_CACHE) >= 512:
+        _FITTED_SHADOW_CACHE.pop(next(iter(_FITTED_SHADOW_CACHE)))
     _FITTED_SHADOW_CACHE[key] = result
     return result
 
@@ -1167,7 +1332,7 @@ class _WindowGlassFollower(QObject):
         super().__init__(widget)
         self._glass, self._shadow, self._radius = glass, shadow, float(radius)
         widget.installEventFilter(self)
-        widget.destroyed.connect(lambda *_args, s=shadow: s.remove())
+        _glass_reaper().watch(widget, ('shadow', shadow))
 
     def eventFilter(self, obj, event):
         if event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
@@ -1242,7 +1407,7 @@ def _want_active_glass(window, owner=None) -> bool:
     if pointer not in _ACTIVE_GLASS_WINDOWS:
         _ACTIVE_GLASS_WINDOWS.add(pointer)
         if owner is not None:
-            owner.destroyed.connect(lambda *_args, p=pointer: _ACTIVE_GLASS_WINDOWS.discard(p))
+            _glass_reaper().watch(owner, ('active', pointer))
     return True
 
 
@@ -1317,6 +1482,91 @@ else:
     BroccoliGlassContainerView = None
 
 
+def _ns_data_bytes(data) -> bytes:
+    """The bytes of an NSData / CFData. Never bytes(data): with PyObjC 12.2 that keeps the whole data alive for ever,
+    each time (2026-11-29, Ryan: "内存占用那么大，都不释放的吗"); a memoryview released right after gives it back."""
+    if data is None:
+        return b''
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    with memoryview(data) as view:
+        return view.tobytes()
+
+
+def _glass_address(obj) -> int:
+    """The C++ address of a Qt object (the same before and while it is destroyed); 0 when unknown."""
+    try:
+        from PyQt6 import sip as _sip
+        return int(_sip.unwrapinstance(obj))
+    except Exception:
+        return 0
+
+
+class _GlassReaper(QObject):
+    """What has to go when a widget or window is deleted: its glass views, its shadow, its window's glass layer
+    (2026-11-28, Ryan: "broccoli 用着用着内存占用那么大，都不释放的吗" — 74 GB). Until then each closed window that had
+    glass was kept alive for ever, because the glass held it; now the glass holds windows weakly, and a closed window
+    is freed — by Python's garbage collector, which may clear a lambda's captured values before Qt reports the
+    window destroyed (the old `destroyed.connect(lambda …, g=…: …)` then failed). So the jobs live here, at module
+    level (never collected), keyed by the object's C++ address, and are plain tuples."""
+
+    def __init__(self):
+        super().__init__()
+        self.jobs = {}
+
+    def watch(self, obj, job):
+        key = _glass_address(obj)
+        if not key:
+            return
+        known = key in self.jobs
+        self.jobs.setdefault(key, []).append(job)
+        if not known:
+            obj.destroyed.connect(self._on_destroyed)
+
+    def _on_destroyed(self, obj=None):
+        for job in self.jobs.pop(_glass_address(obj), []):
+            try:
+                _run_glass_job(job)
+            except Exception:
+                logging.exception('Removing a deleted widget\'s glass failed.')
+
+
+def _run_glass_job(job):
+    kind = job[0]
+    if kind == 'views':                     # ('views', glass view or None, soft shadow or None)
+        if job[1] is not None:
+            job[1].removeFromSuperview()
+        if job[2] is not None:
+            job[2].remove()
+    elif kind == 'shadow':
+        job[1].remove()
+    elif kind == 'layer':                   # ('layer', key, layer)
+        if _WINDOW_GLASS_LAYERS.get(job[1]) is job[2]:
+            _WINDOW_GLASS_LAYERS.pop(job[1], None)
+        job[2].release()
+    elif kind == 'inwindow':                # ('inwindow', window key, glass view, helper)
+        job[2].removeFromSuperview()
+        helpers = _INWINDOW_GLASS_BY_WINDOW.get(job[1], [])
+        if job[3] in helpers:
+            helpers.remove(job[3])
+        if not helpers:
+            _INWINDOW_GLASS_BY_WINDOW.pop(job[1], None)
+    elif kind == 'forget_watches':
+        job[1]._forget_watches()
+    elif kind == 'active':
+        _ACTIVE_GLASS_WINDOWS.discard(job[1])
+
+
+_GLASS_REAPER = []      # [_GlassReaper] once made (a QObject needs the application first)
+
+
+
+def _glass_reaper():
+    if not _GLASS_REAPER:
+        _GLASS_REAPER.append(_GlassReaper())
+    return _GLASS_REAPER[0]
+
+
 class _WindowGlassLayer:
     """One per window: a container view placed just BELOW the window's Qt content view.
     Child glass and soft shadows live in it, at their widget's rectangle. The widgets
@@ -1327,8 +1577,12 @@ class _WindowGlassLayer:
     `clip` mirrors the window's Qt mask (the glass sits outside the masked content view);
     `fade` = (top, bottom) points over which the glass fades out at the window edges."""
 
+    # the window is held weakly (2026-11-28): this layer is kept in _WINDOW_GLASS_LAYERS, so a strong hold kept
+    # every closed window that had glass — a selection-translation pop-up, a dialog — alive for ever
+    top = property(lambda self: self._top_ref())
+
     def __init__(self, top):
-        self.top = top
+        self._top_ref = weakref.ref(top)
         self.view = None
         self._win_id = None
         current_mask = top.mask()
@@ -1336,9 +1590,21 @@ class _WindowGlassLayer:
         edge_fade = getattr(top, '_edge_fade', None)   # a window that fades its content (the shelf)
         self._fade = (float(edge_fade[0]), float(edge_fade[1])) if isinstance(edge_fade, tuple) and len(edge_fade) >= 2 else (0.0, 0.0)
 
+    def release(self):
+        """The window is gone: its container view (and the glass in it) leaves the view tree."""
+        view, self.view = self.view, None
+        if view is not None:
+            try:
+                view.removeFromSuperview()
+            except Exception:
+                pass
+
     def ensure(self) -> bool:
+        top = self.top
+        if top is None:
+            return False
         try:
-            win_id = int(self.top.winId())
+            win_id = int(top.winId())
         except RuntimeError:
             return False
         if self.view is not None and win_id == self._win_id and self.view.superview() is not None:
@@ -1434,13 +1700,16 @@ def _window_glass_layer(top, create=True):
     key = id(top)
     layer = _WINDOW_GLASS_LAYERS.get(key)
     if layer is not None and layer.top is not top:
+        if layer.top is None:               # (its window went without telling: its id is used again)
+            layer.release()
+            _WINDOW_GLASS_LAYERS.pop(key, None)
         layer = None
     if layer is None:
         if not create:
             return None
         layer = _WindowGlassLayer(top)
         _WINDOW_GLASS_LAYERS[key] = layer
-        top.destroyed.connect(lambda *_args, k=key: _WINDOW_GLASS_LAYERS.pop(k, None))
+        _glass_reaper().watch(top, ('layer', key, layer))
     return layer if layer.ensure() else None
 
 
@@ -1465,10 +1734,15 @@ class ChildLiquidGlass(QObject):
     NOT made native. `shadow` = dict(color=, blur=, dy=, pad=); `glass=False` keeps only
     the shadow (for a plain painted panel next to glass widgets)."""
 
+    # the widget and its window are held weakly (2026-11-28, see _GlassReaper): this helper is the widget's child, and
+    # Qt keeps a child's Python side alive as long as the child, so a strong hold here kept the window alive too
+    _widget = property(lambda self: self._widget_ref())
+    _top = property(lambda self: self._top_ref())
+
     def __init__(self, widget, radius, inset=0.0, tint=None, dark=None, radius_for=None, shadow=None, glass=True):
         super().__init__(widget)
-        self._widget = widget
-        self._top = widget.window()
+        self._widget_ref = weakref.ref(widget)
+        self._top_ref = weakref.ref(widget.window())
         self._layer = _window_glass_layer(self._top)
         if self._layer is None or self._top is widget:
             raise RuntimeError('no glass layer for this window')
@@ -1484,17 +1758,15 @@ class ChildLiquidGlass(QObject):
             container.addSubview_(self.glass)
         if shadow is not None:
             self.shadow = _soft_shadow_or_none(container, self.glass, **shadow)
-        glass_view, shadow_helper = self.glass, self.shadow
-        widget.destroyed.connect(lambda *_args, g=glass_view, s=shadow_helper: (
-            g.removeFromSuperview() if g is not None else None, s.remove() if s is not None else None))
+        _glass_reaper().watch(widget, ('views', self.glass, self.shadow))
         # The widget's rectangle in the window changes when it or any parent moves.
-        self._watched = [widget]
+        watched_list = [widget]
         parent = widget.parentWidget()
         while parent is not None and parent is not self._top:
-            self._watched.append(parent)
+            watched_list.append(parent)
             parent = parent.parentWidget()
-        self._watched.append(self._top)
-        for watched in self._watched:
+        watched_list.append(self._top)      # (not kept on self: it would hold the window)
+        for watched in watched_list:
             watched.installEventFilter(self)
         self.sync()
 
@@ -1825,7 +2097,13 @@ class _GlassPaintGate(QObject):
             if not _GLASS_RENDER_STACK:
                 inner = getattr(obj, '_broccoli_inwindow_glass', None)
                 if inner is None or inner is helper or not inner.active:
-                    helper.schedule_refresh()   # (a control with its own glass refreshes that one)
+                    helper.schedule_refresh()
+                else:
+                    # A control with its own glass inside this one (the Daily / Weekly / Monthly bar in the
+                    # activity panel): its own glass is redrawn. Whichever gate Qt asks first takes the
+                    # paint; before 2026-11-14 the outer one dropped it and the bar's glass kept the old
+                    # picture until something else refreshed it (~10 s, Ryan: "点击都不会立刻切换").
+                    inner.schedule_refresh()
                 return True
             rendering = _GLASS_RENDER_STACK[-1]
             if rendering is own or own.isAncestorOf(rendering):
@@ -2009,6 +2287,8 @@ _GLASS_CONTENTS_RECT_TOP_DOWN = False
 
 
 class InWindowLiquidGlass(QObject):
+    _widget = property(lambda self: self._widget_ref())     # (held weakly, 2026-11-28: see _GlassReaper)
+    _top = property(lambda self: self._top_ref())
     """System glass on top of a widget in an opaque-painted window (see the block comment).
     The widget cooperates: while `_liquid_glass_active` it paints nothing, and when
     `_glass_foreground_pass` is set it paints only its foreground (that image goes into
@@ -2021,8 +2301,8 @@ class InWindowLiquidGlass(QObject):
     def __init__(self, widget, radius_for, dark_for=None, rect_for=None, wanted_for=None, tint_for=None,
                  hover_tint=False, look=None):
         super().__init__(widget)
-        self._widget = widget
-        self._top = widget.window()
+        self._widget_ref = weakref.ref(widget)          # weakly, as in ChildLiquidGlass (2026-11-28)
+        self._top_ref = weakref.ref(widget.window())
         own_window = _broccoli_own_ns_window(self._top)
         if self._top is widget or own_window is None:
             raise RuntimeError('no own window for in-window glass')
@@ -2057,20 +2337,17 @@ class InWindowLiquidGlass(QObject):
         objc.objc_object(c_void_p=self._win_id).addSubview_(self.glass)
         _INWINDOW_GLASS_BY_WINDOW.setdefault(id(self._top), []).append(self)
         self._restack_descendants()
-        top_key, glass_view = id(self._top), self.glass
-        widget.destroyed.connect(lambda *_args, k=top_key, g=glass_view, me=self: (
-            g.removeFromSuperview(),
-            _INWINDOW_GLASS_BY_WINDOW.get(k, []).remove(me) if me in _INWINDOW_GLASS_BY_WINDOW.get(k, []) else None))
-        self._watched = [widget]
+        _glass_reaper().watch(widget, ('inwindow', id(self._top), self.glass, self))
+        watched_list = [widget]
         parent = widget.parentWidget()
         while parent is not None and parent is not self._top:
-            self._watched.append(parent)
+            watched_list.append(parent)
             parent = parent.parentWidget()
-        self._watched.append(self._top)
-        self._watches = [_inwindow_glass_watch(watched) for watched in self._watched]
+        watched_list.append(self._top)      # (not kept on self: it would hold the window)
+        self._watches = [_inwindow_glass_watch(watched) for watched in watched_list]
         for watch in self._watches:
             watch.add(self)
-        widget.destroyed.connect(lambda *_args, me=self: me._forget_watches())
+        _glass_reaper().watch(widget, ('forget_watches', self))
         self._install_gate()
         self.sync()
 
@@ -2146,11 +2423,13 @@ class InWindowLiquidGlass(QObject):
             top = getattr(self, '_top', None)
             if top is not None and target is not self._widget and target.window() is not top:
                 continue   # its own window (a hover text, a pop-up): it never paints under this glass
-            key = id(target)
-            if key not in self._gated:
-                self._gated.add(key)
+            # Marked on the widget itself, not by id(): a list rebuilt in place (old rows deleteLater, new rows
+            # made at once) gets new rows whose Python ids are the old rows' — those were taken as gated already
+            # and painted straight into the window under the glass, which showed them as a blurred haze
+            # (Watermelon 2026-11-21). Installing the same filter twice is harmless.
+            if getattr(target, '_broccoli_glass_gate', None) is not self._gate:
+                target._broccoli_glass_gate = self._gate
                 target.installEventFilter(self._gate)
-                target.destroyed.connect(lambda *_args, k=key: self._gated.discard(k))
 
     def on_watched_event(self, obj, event):
         kind = event.type()
@@ -3432,7 +3711,8 @@ class BroccoliMessageDialog(QDialog):
                  default_button_text: str | None = None,
                  size: QSize | None = None,
                  force_dark: bool = False,
-                 approval: bool = False):
+                 approval: bool = False,
+                 pictures: list | None = None):
         super().__init__(parent)
         self._theme_updating = False
         self._force_dark = bool(force_dark)
@@ -3458,6 +3738,35 @@ class BroccoliMessageDialog(QDialog):
         root_layout.addWidget(self.title_lbl)
         root_layout.addWidget(self.message_lbl, 1)
 
+        # pictures side by side under the message (an approval that shows before / after)
+        self._picture_captions = []
+        shown = [(str(caption or ''), pixmap) for caption, pixmap in (pictures or [])
+                 if isinstance(pixmap, QPixmap) and not pixmap.isNull()][:2]
+        if shown:
+            picture_row = QHBoxLayout()
+            picture_row.setContentsMargins(0, 4, 0, 0)
+            picture_row.setSpacing(12)
+            each_w = max(80, (dialog_size.width() - 68 - 12 * (len(shown) - 1)) // len(shown))
+            each_h = max(60, min(220, dialog_size.height() // 3))
+            for caption, pixmap in shown:
+                column = QVBoxLayout()
+                column.setSpacing(4)
+                ratio = max(1.0, float(self.devicePixelRatioF()))
+                scaled = pixmap.scaled(int(each_w * ratio), int(each_h * ratio), Qt.AspectRatioMode.KeepAspectRatio,
+                                       Qt.TransformationMode.SmoothTransformation)
+                scaled.setDevicePixelRatio(ratio)
+                picture = QLabel(self)
+                picture.setPixmap(scaled)
+                picture.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                picture.setFixedHeight(each_h)
+                caption_lbl = QLabel(caption, self)
+                caption_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                self._picture_captions.append(caption_lbl)
+                column.addWidget(picture)
+                column.addWidget(caption_lbl)
+                picture_row.addLayout(column, 1)
+            root_layout.addLayout(picture_row)
+
         button_row = QHBoxLayout()
         button_row.setContentsMargins(0, 8, 0, 0)
         button_row.setSpacing(6)
@@ -3482,6 +3791,15 @@ class BroccoliMessageDialog(QDialog):
         root_layout.addLayout(button_row)
 
         self._apply_theme()
+        if shown:
+            # with pictures the given height is only a start: as tall as the text needs (the
+            # pictures keep their height), up to what a small screen still shows
+            for label in (self.title_lbl, self.message_lbl, self._picture_captions[0]):
+                label.ensurePolished()        # measured with the font the style sheet just gave it
+            text_h = self.message_lbl.heightForWidth(dialog_size.width() - 68)
+            needed = (60 + self.title_lbl.sizeHint().height() + 10 + text_h + 10 + 4 + each_h + 4
+                      + self._picture_captions[0].sizeHint().height() + 10 + 8 + 24 + 12)
+            self.setFixedSize(dialog_size.width(), max(dialog_size.height(), min(needed, 780)))
 
     def _choose_button(self, label: str):
         self.selected_button = str(label or '')
@@ -3518,6 +3836,11 @@ class BroccoliMessageDialog(QDialog):
                 f'font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; '
                 f'font-size: 13px; color: {"#C6CBD4" if dark else "#4A4F58"};'
             )
+            for caption_lbl in getattr(self, '_picture_captions', []):
+                caption_lbl.setStyleSheet(
+                    f'font-family: "Helvetica Neue", Helvetica, Arial, sans-serif; '
+                    f'font-size: 12px; color: {"#8E8E93" if dark else "#A0A0A6"};'
+                )
             for button in getattr(self, '_dialog_buttons', []):
                 button.update_theme()
             self.update()
@@ -3533,8 +3856,9 @@ class BroccoliMessageDialog(QDialog):
 
 # ---- Broccoli 418 lines 16270-16295 ----
 
-def _center_broccoli_dialog(dialog: QDialog, parent=None):
-    dialog.adjustSize()
+def _center_broccoli_dialog(dialog: QDialog, parent=None, adjust_size: bool = True):
+    if adjust_size:
+        dialog.adjustSize()
     parent_widget = parent if isinstance(parent, QWidget) else QApplication.activeWindow()
     if parent_widget is None:
         parent_geometry = QApplication.primaryScreen().availableGeometry()
@@ -3546,6 +3870,19 @@ def _center_broccoli_dialog(dialog: QDialog, parent=None):
         parent_geometry = QRect(parent_widget.mapToGlobal(QPoint(0, 0)), parent_widget.size())
     dialog_geometry = dialog.frameGeometry()
     dialog_geometry.moveCenter(parent_geometry.center())
+    # The main window is away and the circle's answer card is out (style book 5.1.8): the dialog goes
+    # beside the card it belongs to — right of it, left when there is no room — not where the main
+    # window last was.
+    beside = getattr(parent_widget, 'dialog_anchor_rect', None)
+    beside = beside() if callable(beside) else None
+    if isinstance(beside, QRect) and not beside.isEmpty():
+        parent_geometry = QRect(beside)
+        beside_screen = QGuiApplication.screenAt(beside.center()) or QGuiApplication.primaryScreen()
+        room = beside_screen.availableGeometry() if beside_screen is not None else QRect(beside)
+        left = beside.right() + 1 + 12
+        if left + dialog_geometry.width() > room.right() + 1:
+            left = beside.left() - 12 - dialog_geometry.width()
+        dialog_geometry.moveTo(left, beside.bottom() + 1 - dialog_geometry.height())
     # Keep the whole dialog on a screen. The parent can be partly or fully off-screen (the
     # main window tucked against a screen edge leaves only a 2 pt sliver), and a dialog
     # centred on it would then open where nobody can see it.
@@ -3621,12 +3958,21 @@ def _native_alert_origin(window, parent):
 
 # ---- Broccoli 418 lines 16396-16469 ----
 
-def run_native_alert(parent, title: str, message: str, labels, default_label=None, force_dark: bool = False):
-    """Show an app-modal NSAlert; return the clicked label (None if it closed otherwise)."""
+def run_native_alert(parent, title: str, message: str, labels, default_label=None, force_dark: bool = False,
+                     check_label=None, check_result=None, escape_label=None):
+    """Show an app-modal NSAlert; return the clicked label (None if it closed otherwise).
+    check_label: the system's own "Don't ask again" checkbox under the message, with this text; its state after the
+    alert closes is appended to the list check_result. escape_label: this button answers Esc (instead of the guess
+    from the Cancel / Deny / No labels). Both optional (2026-11-28, the family's "app not on this Mac" prompt)."""
     order, escape = native_alert_plan(labels, default_label)
+    if escape_label is not None and str(escape_label) in order and str(escape_label) != order[0]:
+        escape = str(escape_label)
     alert = AppKit.NSAlert.alloc().init()
     alert.setMessageText_(str(title or ''))
     alert.setInformativeText_(str(message or ''))
+    if check_label:
+        alert.setShowsSuppressionButton_(True)
+        alert.suppressionButton().setTitle_(str(check_label))
     for label in order:
         alert.addButtonWithTitle_(label)
     buttons = list(alert.buttons())
@@ -3709,6 +4055,11 @@ def run_native_alert(parent, title: str, message: str, labels, default_label=Non
             AppKit.NSEvent.removeMonitor_(monitor)
     for _target, timer in keep:
         timer.invalidate()
+    if check_label and isinstance(check_result, list):
+        try:
+            check_result.append(bool(int(alert.suppressionButton().state())))
+        except Exception:
+            check_result.append(False)
     return order[index] if 0 <= index < len(order) else None
 
 # ---- Broccoli 418 lines 16472-16482 ----
@@ -3748,11 +4099,13 @@ def ask_broccoli_message(parent,
                          size: QSize | None = None,
                          force_dark: bool = False,
                          approval: bool = False,
-                         escape_button_text: str | None = None) -> str:
+                         escape_button_text: str | None = None,
+                         pictures: list | None = None) -> str:
     """approval=True: an approval with details (the MCP tool request) — shown as a Broccoli
     approval dialog like the terminal / computer-use ones, not as the system alert (that is
     for notices and quick questions). escape_button_text: what Esc / closing the dialog means
-    (for an approval its "Deny"; without it the default button was returned)."""
+    (for an approval its "Deny"; without it the default button was returned). pictures:
+    [(caption, QPixmap)] shown side by side under the message (before / after of a change)."""
     if native_alerts_available() and not approval:
         try:
             chosen = run_native_alert(parent, title, message, buttons, default_button_text, force_dark)
@@ -3770,6 +4123,7 @@ def ask_broccoli_message(parent,
         size=size,
         force_dark=force_dark,
         approval=approval,
+        pictures=pictures,
     )
     _center_broccoli_dialog(dialog, parent)
     dialog.exec()
@@ -3848,13 +4202,43 @@ def apply_native_titlebar(widget, normal_size_buttons=False, fixed_buttons=False
 
 def install_native_traffic_lights(cls, **options):
     """apply_native_titlebar for every window of `cls`, run just before each show (the native window
-    exists, but is not on screen yet)."""
+    exists, but is not on screen yet).
+    Also keeps the window's size when Qt rebuilds its native window to draw a web page: on the first
+    show of a window holding a web view, Qt (6.12) takes the window down and makes a new one that
+    draws with Metal; while the old one comes down it reports the title bar's 32 pt as lost, so the
+    new window came up that much shorter (the Open Connector console, docked as tall as the main
+    window, ended 32 pt short). The size from just before the rebuild is put back on the show that
+    follows — only when the drawing surface changed, so a rebuild of our own (the editor's
+    always-on-top switch) is left as it was."""
+    from PyQt6.QtGui import QPlatformSurfaceEvent
     original = cls.showEvent
+    original_event = cls.event
+
+    def event(self, ev, _original=original_event):
+        try:
+            if (ev.type() == QEvent.Type.PlatformSurface
+                    and ev.surfaceEventType() == QPlatformSurfaceEvent.SurfaceEventType.SurfaceAboutToBeDestroyed):
+                handle = self.windowHandle()
+                self._native_lights_rebuild = (QRect(self.geometry()),
+                                               handle.surfaceType() if handle is not None else None)
+        except Exception:
+            pass
+        return _original(self, ev)
 
     def showEvent(self, event, _original=original):
         apply_native_titlebar(self, **options)
         _original(self, event)
+        rebuild = getattr(self, '_native_lights_rebuild', None)
+        self._native_lights_rebuild = None
+        if rebuild is None:
+            return
+        wanted, surface_before = rebuild
+        handle = self.windowHandle()
+        if (handle is not None and surface_before is not None and handle.surfaceType() != surface_before
+                and wanted.isValid() and self.geometry() != wanted):
+            self.setGeometry(wanted)
 
+    cls.event = event
     cls.showEvent = showEvent
 
 # ---- Broccoli 418 lines 17835-18046 ----
@@ -4643,7 +5027,7 @@ def edge_hint_symbol_pixmap(name: str, color, size: int = 14, dpr: float = 2.0):
                 finally:
                     AppKit.NSGraphicsContext.restoreGraphicsState()
                 png = rep.representationUsingType_properties_(AppKit.NSBitmapImageFileTypePNG, {})
-                glyph = QImage.fromData(bytes(png))
+                glyph = QImage.fromData(_ns_data_bytes(png))
                 if not glyph.isNull():
                     pixmap = QPixmap(pixels, pixels)
                     pixmap.setDevicePixelRatio(dpr)
@@ -4732,3 +5116,376 @@ class StrawberryDropdown(DropdownButton):
 
     def setMaxVisibleItems(self, count):
         pass
+
+
+# ════ App-wide pieces every app installs (moved here from Broccoli's main file, 2026-11-28) ════════════
+# Ryan 2026-11-28: a fix made in one app must reach the others — these were in Broccoli only.
+
+# ── small windows open over the window that called them (Broccoli 554, 2026-11-24) ──────────────────
+_MAIN_WINDOW = {'widget': None}
+
+
+def set_main_window(widget):
+    """The app's main window: a dialog with no owner and no active window opens over it."""
+    _MAIN_WINDOW['widget'] = widget
+
+
+def place_dialog_over_owner(dialog) -> bool:
+    """A dialog the code did not place opens centred over the window that called it, kept on that screen
+    (style book 3: "对话框……出现在叫出它的那个窗口上方"). 2026-11-24, Ryan: "批注的那个窗口，它会飘到整个屏幕的
+    左上角…所有的小窗口都得在这个主窗口的这个页面范围之内". Qt centres a dialog on its parent just before showing
+    it, but with Liquid Glass fit_dialog_window_to_card then moves the window by its see-through margin, and for a
+    dialog whose parent is a panel with its own native glass view Qt's own guess was the screen's corner. Runs
+    from the application's Show filter (after Qt's guess, before the fit): only dialogs never moved by the code
+    (WA_Moved — Qt clears it after its guess)."""
+    from PyQt6.QtWidgets import QFileDialog
+    if not isinstance(dialog, QDialog) or not dialog.isWindow() or isinstance(dialog, QFileDialog):
+        return False
+    if dialog.testAttribute(Qt.WidgetAttribute.WA_Moved) or getattr(dialog, '_placed_over_owner', False):
+        return False
+    dialog._placed_over_owner = True
+    owner = dialog.parentWidget()
+    if owner is None:
+        owner = QApplication.activeWindow()
+        if owner is dialog:
+            owner = None
+    if owner is None:
+        main = _MAIN_WINDOW['widget']
+        owner = main if isinstance(main, QWidget) and main.isVisible() else None
+    if owner is None:
+        return False
+    anchor = getattr(owner, 'dialog_anchor_rect', None)
+    target = owner if callable(anchor) else owner.window()
+    if not callable(anchor) and (target.width() < 200 or target.height() < 120):
+        # the window is tucked into its strip at the screen's edge: the middle of that screen, not the 10-pt strip
+        screen = target.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            frame = dialog.frameGeometry()
+            frame.moveCenter(screen.availableGeometry().center())
+            dialog.move(frame.topLeft())
+            return True
+    _center_broccoli_dialog(dialog, target, adjust_size=False)
+    return True
+
+
+class _DialogPlacementFilter(QObject):
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Show and isinstance(obj, QDialog):
+            try:
+                place_dialog_over_owner(obj)
+            except Exception:
+                logging.exception('A dialog could not be placed over its window.')
+        return False
+
+
+_DIALOG_PLACEMENT = {'filter': None}
+
+
+def install_dialog_placement(main_window=None):
+    """Every dialog of the app the code does not place opens over its window (install once, after the glass
+    surfaces so the fit comes after the placing)."""
+    if main_window is not None:
+        set_main_window(main_window)
+    if _DIALOG_PLACEMENT['filter'] is None:
+        _DIALOG_PLACEMENT['filter'] = _DialogPlacementFilter(app)
+        app.installEventFilter(_DIALOG_PLACEMENT['filter'])
+    return _DIALOG_PLACEMENT['filter']
+
+
+# ── the menu-bar icon must not crash the app on macOS 27 (Broccoli 2026-08-29; Watermelon) ────────────
+# macOS 27 drives status items with gesture recognisers. Qt's cocoa plugin (QCocoaSystemTrayIcon::emitActivated,
+# every released Qt <= 6.11.2 and 6.12) reads NSApp.currentEvent when the menu opens — by then a stale
+# MouseExited, not the click — and calls -[NSEvent clickCount] on it; AppKit raises "Invalid message sent to
+# event" and the whole process ends. Until a released PyQt6-Qt6 carries Qt's guard, clickCount answers 0 for an
+# event that is not a mouse event; real mouse events go the original way.
+_NSEVENT_CLICKCOUNT_GUARD = None
+
+
+def install_tray_click_guard() -> bool:
+    """True when installed (or already installed). Call before the tray icon is shown."""
+    global _NSEVENT_CLICKCOUNT_GUARD
+    if _NSEVENT_CLICKCOUNT_GUARD is not None:
+        return True
+    if sys.platform != 'darwin':
+        return False
+    try:
+        import ctypes
+        import ctypes.util
+        ctypes.CDLL('/System/Library/Frameworks/AppKit.framework/AppKit')
+        lib = ctypes.CDLL(ctypes.util.find_library('objc') or '/usr/lib/libobjc.dylib')
+        lib.objc_getClass.restype = ctypes.c_void_p
+        lib.objc_getClass.argtypes = [ctypes.c_char_p]
+        lib.sel_registerName.restype = ctypes.c_void_p
+        lib.sel_registerName.argtypes = [ctypes.c_char_p]
+        lib.class_getInstanceMethod.restype = ctypes.c_void_p
+        lib.class_getInstanceMethod.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        lib.method_getImplementation.restype = ctypes.c_void_p
+        lib.method_getImplementation.argtypes = [ctypes.c_void_p]
+        lib.method_setImplementation.restype = ctypes.c_void_p
+        lib.method_setImplementation.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        ns_event = lib.objc_getClass(b'NSEvent')
+        sel_click = lib.sel_registerName(b'clickCount')
+        sel_type = lib.sel_registerName(b'type')
+        method = lib.class_getInstanceMethod(ns_event, sel_click) if ns_event else None
+        if not method:
+            return False
+        imp_t = ctypes.CFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)     # NSInteger (id, SEL)
+        type_t = ctypes.CFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p)   # NSUInteger (id, SEL)
+        original = imp_t(lib.method_getImplementation(method))
+        event_type = type_t(ctypes.cast(lib.objc_msgSend, ctypes.c_void_p).value)
+        # the NSEventTypes clickCount is legal for: left/right down+up, moved, left/right dragged, other down/up/dragged
+        mouse_types = frozenset({1, 2, 3, 4, 5, 6, 7, 25, 26, 27})
+
+        def _guarded_click_count(self_ptr, cmd_ptr):
+            try:
+                if self_ptr and event_type(self_ptr, sel_type) in mouse_types:
+                    return original(self_ptr, cmd_ptr)
+            except Exception:
+                pass
+            return 0
+
+        replacement = imp_t(_guarded_click_count)
+        lib.method_setImplementation(method, ctypes.cast(replacement, ctypes.c_void_p).value)
+        _NSEVENT_CLICKCOUNT_GUARD = (replacement, original, event_type, lib)   # alive until the process ends
+        return True
+    except Exception:
+        logging.exception('macOS NSEvent clickCount guard install failed')
+        return False
+
+
+# ── Edit menu: Cut / Copy / Paste in the menu bar (Broccoli 394, 2026-11-07) ──────────────────────────
+# PopClip and tools like it cannot read text selected in a web page (the apps turn the pages' accessibility off
+# against crashes), so they look in the menu bar for "the ⌘C item": when there is one they press ⌘C to take the
+# text, and whether Cut / Copy / Paste can be chosen decides which of their buttons show. With only "Actions" in
+# the menu bar PopClip got no text and showed just its broom. The three items act on what has the keyboard;
+# Copy can always be chosen, Cut and Paste only where one can type. Typed ⌘C / ⌘V still go to the focused box
+# first (web pages and text boxes take them before the menu).
+EDIT_MENU_PAGE_EDITABLE_JS = r"""(function(){var e=document.activeElement;if(!e)return false;
+var t=(e.tagName||'').toUpperCase();if(t==='IFRAME'||t==='FRAME')return true;
+if(e.isContentEditable)return true;if(e.disabled||e.readOnly)return false;if(t==='TEXTAREA')return true;
+if(t!=='INPUT')return false;return ['button','submit','reset','checkbox','radio','range','color','file',
+'image','hidden'].indexOf((e.type||'text').toLowerCase())<0;})()"""
+EDIT_MENU_ACTIONS = {}
+
+
+def _web_widgets():
+    module = sys.modules.get('PyQt6.QtWebEngineWidgets')
+    core = sys.modules.get('PyQt6.QtWebEngineCore')
+    return (getattr(module, 'QWebEngineView', None), core)
+
+
+def edit_menu_target() -> tuple:
+    """What has the keyboard: ('text', a Qt text box) / ('web', the web view) / ('', the widget or None)."""
+    widget = QApplication.focusWidget()
+    if isinstance(widget, (QLineEdit, QTextEdit, QPlainTextEdit)):
+        return 'text', widget
+    view_class, _core = _web_widgets()
+    node = widget
+    while node is not None and view_class is not None:
+        if isinstance(node, view_class):   # the page's own focus widget sits inside the view
+            return 'web', node
+        node = node.parentWidget()
+    return '', widget
+
+
+def edit_menu_run(command: str):
+    """Cut / Copy / Paste from the menu (or its key, or PopClip pressing it) on what has the keyboard."""
+    kind, widget = edit_menu_target()
+    if kind == 'web':
+        _view, core = _web_widgets()
+        action = {'cut': 'Cut', 'copy': 'Copy', 'paste': 'Paste'}[command]
+        widget.page().triggerAction(getattr(core.QWebEnginePage.WebAction, action))
+    elif kind == 'text':
+        if command == 'copy' or not widget.isReadOnly():
+            getattr(widget, command)()
+    elif widget is not None:
+        # anything else (a list, a selectable label) does it from its keys, as before this menu existed
+        from PyQt6.QtGui import QKeyEvent
+        key, text = {'cut': (Qt.Key.Key_X, 'x'), 'copy': (Qt.Key.Key_C, 'c'), 'paste': (Qt.Key.Key_V, 'v')}[command]
+        for event_type in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            QApplication.sendEvent(widget, QKeyEvent(event_type, key, Qt.KeyboardModifier.ControlModifier, text))
+
+
+def edit_menu_allow_typing(allowed: bool):
+    try:
+        EDIT_MENU_ACTIONS['cut'].setEnabled(bool(allowed))
+        EDIT_MENU_ACTIONS['paste'].setEnabled(bool(allowed))
+    except (RuntimeError, KeyError):   # quitting: the keyboard moves while the menu is already gone
+        pass
+
+
+def edit_menu_sync(*_args):
+    """Cut and Paste usable only where one can type (PopClip then shows only Copy on a page).
+    Run when the keyboard moves, and when a web page's selection changes (its focus moves inside)."""
+    kind, widget = edit_menu_target()
+    if kind == 'text':
+        edit_menu_allow_typing(not widget.isReadOnly())
+        return
+    page = widget.page() if kind == 'web' else None
+    if page is None:
+        edit_menu_allow_typing(False)
+        return
+    if not page.property('appEditMenuWatched'):
+        page.setProperty('appEditMenuWatched', True)
+        page.selectionChanged.connect(edit_menu_sync)
+
+    def answer(result, page=page):
+        kind_now, view_now = edit_menu_target()
+        if kind_now == 'web' and view_now.page() is page:
+            edit_menu_allow_typing(True if result is None else bool(result))   # no answer: leave them usable
+
+    try:
+        _view, core = _web_widgets()
+        page.runJavaScript(EDIT_MENU_PAGE_EDITABLE_JS, core.QWebEngineScript.ScriptWorldId.ApplicationWorld.value, answer)
+    except Exception:
+        logging.exception('Edit menu: asking the page where its focus is failed.')
+        edit_menu_allow_typing(True)
+
+
+def install_edit_menu(menubar):
+    """Adds "Edit" (Cut / Copy / Paste) to the app's menu bar. Call once, after the app's own menus."""
+    if EDIT_MENU_ACTIONS:
+        return EDIT_MENU_ACTIONS
+    edit_menu = menubar.addMenu(_tr("Edit"))
+    for command, label, key in (('cut', _tr("Cut"), QKeySequence.StandardKey.Cut),
+                                ('copy', _tr("Copy"), QKeySequence.StandardKey.Copy),
+                                ('paste', _tr("Paste"), QKeySequence.StandardKey.Paste)):
+        action = QAction(label, edit_menu)
+        action.setShortcut(QKeySequence(key))
+        action.setMenuRole(QAction.MenuRole.NoRole)
+        action.triggered.connect(lambda _checked=False, c=command: edit_menu_run(c))
+        edit_menu.addAction(action)
+        EDIT_MENU_ACTIONS[command] = action
+    EDIT_MENU_ACTIONS['menu'] = edit_menu
+    app.focusChanged.connect(edit_menu_sync)
+    edit_menu_sync()
+    return EDIT_MENU_ACTIONS
+
+
+# ── web tables vs. selection tools (Broccoli 493) ─────────────────────────────────────────────────────
+# Qt 6.12 on macOS describes a web page's tables wrongly to assistive programs: what is inside a table cell cannot
+# say what it is inside of. A selection tool (PopClip…) looks at the element under the mouse and watches it; the
+# right-click on a link in a table selects its word, the page reports the change, macOS asks the element for its
+# parent and Qt crashes (the whole program quits). The start-up switch that turns the web accessibility tree off no
+# longer keeps web elements away in Qt 6.12. So every page gets this script: a table that does not name a role of
+# its own is described as plain content (role="presentation") — nothing changes on screen or for the page's own
+# scripts (it runs in its own script world); only "row 2, column 3" is no longer announced by screen readers.
+WEB_TABLE_ACCESSIBILITY_GUARD_NAME = 'app-table-accessibility-guard'
+WEB_TABLE_ACCESSIBILITY_GUARD_JS = r"""
+(function () {
+  if (window.__appTableAccessibilityGuard) { return; }
+  window.__appTableAccessibilityGuard = true;
+  function mark(root) {
+    if (!root || root.nodeType !== 1 && root.nodeType !== 9) { return; }
+    if (root.nodeType === 1 && root.tagName === 'TABLE' && !root.hasAttribute('role')) {
+      root.setAttribute('role', 'presentation');
+    }
+    if (!root.querySelectorAll) { return; }
+    var tables = root.querySelectorAll('table:not([role])');
+    for (var i = 0; i < tables.length; i++) { tables[i].setAttribute('role', 'presentation'); }
+  }
+  mark(document);
+  try {
+    new MutationObserver(function (changes) {
+      for (var i = 0; i < changes.length; i++) {
+        var added = changes[i].addedNodes;
+        for (var j = 0; j < added.length; j++) { mark(added[j]); }
+      }
+    }).observe(document, { childList: true, subtree: true });
+  } catch (e) {}
+})();
+"""
+
+
+def install_web_table_accessibility_guard(profile) -> bool:
+    """Every page of this web profile (sub-frames too) gets the table script, once."""
+    try:
+        core = sys.modules.get('PyQt6.QtWebEngineCore')
+        scripts = profile.scripts()
+        if scripts.find(WEB_TABLE_ACCESSIBILITY_GUARD_NAME):
+            return True
+        script = core.QWebEngineScript()
+        script.setName(WEB_TABLE_ACCESSIBILITY_GUARD_NAME)
+        script.setInjectionPoint(core.QWebEngineScript.InjectionPoint.DocumentCreation)
+        script.setWorldId(core.QWebEngineScript.ScriptWorldId.ApplicationWorld)
+        script.setRunsOnSubFrames(True)
+        script.setSourceCode(WEB_TABLE_ACCESSIBILITY_GUARD_JS)
+        scripts.insert(script)
+        return True
+    except Exception:
+        logging.exception('Could not install the table accessibility script on a web profile.')
+        return False
+
+
+def _guard_view_profile(view):
+    """Every web view: its profile gets the table script (DocumentCreation, all frames) before the view is first
+    shown; a page already loaded by then gets it at once. Runs from the application's event filter, before the
+    view handles its Show (the apps' "Show on all Spaces" marks rely on the window's native view being rebuilt
+    for the web view right then, measured on the real screen 2026-11-28)."""
+    try:
+        page = view.page()
+        profile = page.profile() if page is not None else None
+        if profile is None:
+            return
+        fresh = not profile.scripts().find(WEB_TABLE_ACCESSIBILITY_GUARD_NAME)
+        install_web_table_accessibility_guard(profile)
+        if fresh or not page.property('appTableGuarded'):
+            page.setProperty('appTableGuarded', True)
+            core = sys.modules.get('PyQt6.QtWebEngineCore')
+            page.runJavaScript(WEB_TABLE_ACCESSIBILITY_GUARD_JS, core.QWebEngineScript.ScriptWorldId.ApplicationWorld.value)
+    except Exception:
+        logging.exception('Could not guard a web view against the table accessibility crash.')
+
+
+class _WebViewGuardFilter(QObject):
+    """Every web view gets the table script when it is first shown — seen from the application's event filter
+    (before the view handles the show), so the view's own showEvent is left exactly as Qt has it.
+    A window whose web view is shown this way opens without Qt's "the pointer is already in here": hover-only
+    controls (Watermelon's side handles) check the pointer on Show themselves.)"""
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Show and _VIEW_FOR_GUARD and isinstance(obj, _VIEW_FOR_GUARD[0]) \
+                and not obj.property('appTableGuardSeen'):
+            obj.setProperty('appTableGuardSeen', True)
+            _guard_view_profile(obj)     # now, before the view's own show (a later call made Qt rebuild the window
+                                         # after the app had marked it for all Spaces — Watermelon, real screen)
+        return False
+
+
+_VIEW_FOR_GUARD = []
+_WEB_VIEW_GUARD_FILTER = []
+if sys.modules.get('PyQt6.QtWebEngineWidgets') is not None:
+    _VIEW_FOR_GUARD.append(sys.modules['PyQt6.QtWebEngineWidgets'].QWebEngineView)
+    _WEB_VIEW_GUARD_FILTER.append(_WebViewGuardFilter(app))
+    app.installEventFilter(_WEB_VIEW_GUARD_FILTER[0])
+    try:
+        install_web_table_accessibility_guard(sys.modules['PyQt6.QtWebEngineCore'].QWebEngineProfile.defaultProfile())
+    except Exception:
+        logging.exception('Could not guard the default web profile.')
+
+
+# ── Stage Manager (2026-11-25, Ryan about Strawberry: "它有的时候左边显示就会突然空出来这么一块"; then the same for
+# Watermelon, Tomato, Raspberry; Broccoli 2026-11-28) ─────────────────────────────────────────────────────────
+# A main window that is a panel, not a document window, is marked as one that belongs to no stage and shows with
+# every app's (auxiliary + can join all applications, never primary), so the system has no stage to fit it into.
+_NS_WINDOW_PRIMARY = 1 << 16
+_NS_WINDOW_AUXILIARY = 1 << 17
+_NS_WINDOW_CAN_JOIN_ALL_APPLICATIONS = 1 << 18
+
+
+def keep_out_of_stage_manager(widget):
+    if sys.platform != 'darwin' or QGuiApplication.platformName() != 'cocoa':
+        return False   # no system window behind the widget (e.g. Qt drawing off screen)
+    window = _broccoli_own_ns_window(widget)
+    if window is None:
+        return False
+    try:
+        behavior = int(window.collectionBehavior())
+        wanted = (behavior & ~_NS_WINDOW_PRIMARY) | _NS_WINDOW_AUXILIARY | _NS_WINDOW_CAN_JOIN_ALL_APPLICATIONS
+        if wanted != behavior:
+            window.setCollectionBehavior_(wanted)
+            logging.info('Window marked as outside Stage Manager: behaviour %#x -> %#x', behavior,
+                         int(window.collectionBehavior()))
+        return True
+    except Exception:
+        logging.exception('The Stage Manager mark could not be set')
+        return False

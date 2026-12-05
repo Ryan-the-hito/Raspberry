@@ -12,7 +12,7 @@
 
 **Raspberry is a full-screen app launcher for the Mac: the Launchpad you knew, with your own groups, rebuilt in Liquid Glass.** Click its Dock icon and every app on your Mac is there on the blurred wallpaper; click a group and it opens as a pane of glass. You sort things by right-click, by dragging or from the keyboard, and Raspberry keeps your groups, their order and your pages in plain files on your own Mac.
 
-Latest version: **v0.0.20** · Interface languages: English / 简体中文 / 日本語
+Latest version: **v1.0.0** · Interface languages: English / 简体中文 / 日本語
 
 From v0.0.17 on there is **one Raspberry**. The Free and Pro editions have been merged: everything the Pro edition had (importing your Launchpad groups, backups, languages, aliases, drag sorting) is in the one download.
 
@@ -78,6 +78,7 @@ Right-click a group: **Rename** or **Dissolve this group** (its apps go back to 
 - **📄 Keep every page on its own** (off by default). Off: the icons are one long row cut into pages, and a gap is filled from the next page. On: each page keeps its own icons, and removing one does not pull the others across.
 - **🗜 Compact Mode**: the columns move as close together as the rows. Useful on a wide screen.
 - **Flipping speed**: a slider in the Actions menu.
+- **▦ Rows and columns**: 4–12 columns and 3–8 rows per page (7 × 5 by default). Sizes the screen has no room for are greyed out; a smaller grid is always allowed. Group panels follow, and icons can shrink to 64 points to fit more.
 - The icons are sized to the screen, and a group's panel always fits the screen it is on: smaller icons first, then fewer rows per page.
 
 ### Search
@@ -121,16 +122,20 @@ The focused icon has a ring in the system's accent colour.
 ### Where it shows
 
 - **The Dock.** By default Raspberry hides the Dock while it is open and brings it back when it closes. *🪟 Always show Dock* keeps the Dock visible (Raspberry leaves room for it); *🌀 Always hide Dock* keeps it hidden.
-- **🖥 Show on all Spaces** (off by default). On: Raspberry follows you from desktop to desktop and can open over another app's full-screen Space. Raspberry restarts once when you switch this on.
+- **🖥 Show on all Spaces** (off by default). On: Raspberry follows you from desktop to desktop, and a click on its Dock icon opens it right where you are — over another app's full-screen window too, without taking you back to the ordinary desktop. Raspberry restarts once when you switch this on. With it on, the Raspberry in the Dock is a small app that only wakes Raspberry (no "running" dot, no *Quit* in its menu), and Raspberry's menus are in **its icon on the right of the menu bar**, with *Quit Raspberry* at the bottom.
+- **🎨 Menu-bar icon**: *Colourful* (nine raspberries, the default) or *Black and white* (white or black with the menu bar).
+- **🖼 Dock icon**: *Classic* (the default) or *Glass* (a raspberry in glass cubes). If Raspberry is already in your Dock, the first switch needs one step — drag Raspberry out of the Dock until "Remove" appears and back in from Applications, or log out and in; Raspberry tells you when. After that every switch shows at once.
+- **📌 Add to Dock automatically** (ticked by default; at work with *🖥 Show on all Spaces* on): Raspberry then runs in the background, so unless it is kept in the Dock its icon bounces a few times and is gone. When you open Raspberry and it is not in the Dock, it adds its icon there itself (the Dock restarts once and is gone for about a second). If you do not want that, untick this, then drag the icon out of the Dock.
 - **🖼 Blur the wallpaper only** (on by default). Off: the old look, a blur of whatever is behind the window.
 - **🕹 Traditional Mode** (on by default): one click opens, a click on an empty spot closes, as in Launchpad. Off: the double-click mode of the early versions.
-- **🛠️ Start on login**.
+- **🛠️ Start on login**: opens Raspberry where it really is (it need not be in /Applications), in the background, without showing the launcher.
+- **One Raspberry at a time.** Opening it again (a double-click on the app, a start from the Terminal) brings up the launcher of the one that is running instead of starting a second copy.
 
 ### Works with Broccoli and other AI apps
 
-Raspberry offers its functions as a set of 26 tools (MCP), so an AI can manage your apps for you: "put these apps into one group", "hide the apps I never use", "sort the loose apps by name".
+Raspberry offers its functions as a set of 29 tools (MCP), so an AI can manage your apps for you: "put these apps into one group", "hide the apps I never use", "sort the loose apps by name".
 
-- **Tools.** See the app list and the layout of each page, open an app, create / rename / dissolve groups, add apps to a group and take them out, sort inside a group, sort the launcher and move items between pages, hide and restore apps, give an app another name, the switches in the menu, the paging speed, update one icon, back up, rescan apps, move an app to the Trash, open and close the launcher, search, turn pages.
+- **Tools.** See the app list and the layout of each page, open an app, create / rename / dissolve groups, add apps to a group and take them out, sort inside a group, sort the launcher and move items between pages, hide and restore apps, give an app another name, the switches in the menu (the menu-bar and Dock icons too), the paging speed, the number of rows and columns, Start on login, update one icon, back up, rescan apps, move an app to the Trash, open and close the launcher, search, turn pages.
 - **With [Broccoli](https://github.com/Ryan-the-hito/Broccoli) on the same Mac**, the tools attach to Broccoli by themselves; nothing to set up. When Raspberry is not running, it is opened in the background when needed, without showing the launcher.
 - **Other AI apps** (Claude Desktop, Claude Code, Cursor, Codex and so on): click *Actions › 🔌 Use in other AI apps…*. The setup is copied; paste it into that app's MCP settings. Once is enough: the tools of the author's other apps on this Mac (Tomato, Broccoli, Watermelon, Strawberry) come along.
 - **What AI does not get**: restoring a backup, clearing all groups, importing from Launchpad, clearing the icon cache, *Show on all Spaces* and the language. These stay in the menu. Read-only tools are used directly; for tools that change something, the AI app decides whether to ask you first.
@@ -138,7 +143,7 @@ Raspberry offers its functions as a set of 26 tools (MCP), so an AI can manage y
 
 ### One-click update
 
-*Info › 🆕 Check for Updates*. Raspberry also checks shortly after it starts and once a day. When there is a new version, it downloads it, checks it, replaces itself and opens again. Your groups and settings stay.
+*Info › 🆕 Check for Updates*. Raspberry also checks once shortly after it starts; when a new version is out it posts a system notification, and a click on it opens the update window (after a start at login there is only the notification). The update downloads the new version, checks it, replaces Raspberry and opens it again. Your groups and settings stay.
 
 ### Your data stays on your Mac
 
@@ -154,6 +159,8 @@ Everything is in this folder, as ordinary files:
 - `Backups/`: the arrangements you saved.
 
 The icon cache is in `~/Library/Caches/com.ryanthehito.raspberry/icon_cache` and can be deleted at any time.
+
+If something goes wrong, the log is `~/Library/Application Support/com.ryanthehito.raspberry/raspberry_errors.log` (and `raspberry_crash.log` after a crash); please attach it when you report a problem. The files of groups and order are always written in full before they replace the old ones, so they are never left half written.
 
 Up to v0.0.16 these were hidden files in your home folder (`~/.launchpad_…`, `~/.raspberry_…`). The first start of a newer version moves them here and keeps a copy of the old ones in `Backups/before_move_<time>`.
 
@@ -240,13 +247,14 @@ https://github.com/user-attachments/assets/e783b225-b88b-4d3e-8642-3202b0f5c1cd
 
 ## Download and install
 
-1. Open the [latest release](https://github.com/Ryan-the-hito/Raspberry/releases/latest) and download the `.dmg` file under *Assets* (for example `Raspberry_v0.0.20.1.dmg`).
+1. Open the [latest release](https://github.com/Ryan-the-hito/Raspberry/releases/latest) and download the `.dmg` file under *Assets* (for example `Raspberry_v1.0.0.dmg`).
 2. Open the DMG and drag Raspberry into the Applications folder.
 3. Open Raspberry. On the first start it indexes your apps and their icons; this can take up to a few minutes. Please wait and do not quit it. It does not happen again afterwards.
 4. Permissions, in *System Settings › Privacy & Security*:
    - **Automation**: allow it when macOS asks. Raspberry uses it to hide and show the Dock.
    - **Screen Recording** (optional): Raspberry never asks for it. If it already has it, the blurred background is taken from the wallpaper exactly as it is on the screen, moving wallpapers included; without it, Raspberry reads the wallpaper's picture file.
 5. **Later updates**: *Info › 🆕 Check for Updates* does the rest.
+   - **Coming to v1.0.0**: Raspberry is now built as an outer app (the Dock icon) with the real Raspberry inside it, so macOS may ask for a permission once more. Click *Allow*.
    - **Coming from v0.0.18 or earlier: install this version by hand once** (download the DMG and replace the app). The one-click update in v0.0.18 downloads the new version but cannot swap it in after quitting; it really works from v0.0.19 on.
    - If you had the Free edition: this is now the full Raspberry, with everything the Pro edition had.
    - Your groups are kept. On the first start the data moves to the new folder (see "Your data stays on your Mac"); Raspberry tells you once when it has done so.
@@ -268,7 +276,7 @@ https://github.com/user-attachments/assets/e783b225-b88b-4d3e-8642-3202b0f5c1cd
 2. **Open an app or a group.** One click. A group opens as a panel; click outside it, or press Tab, to go back.
 3. **Make a group.** Right-click an app › *Combine into a group* › *🆕 New group*, or drag the app onto "New group" in the list at the side. Right-click the group to rename it.
 4. **Put things in order.** Drag icons and groups, or focus one with the arrow keys and swap it with its neighbour (⌃ / ⌥ / ⌘ + ← / →). *🔤 Sort ungrouped apps alphabetically* does the loose apps in one go.
-5. **Reach the menus.** The launcher covers the menu bar. Move the mouse to the top edge of the screen: the menu bar appears, with Raspberry's **Actions**, **Info** and **Language** menus. Every switch mentioned on this page is in Actions.
+5. **Reach the menus.** The launcher covers the menu bar. Move the mouse to the top edge of the screen: the menu bar appears, with Raspberry's **Actions**, **Info** and **Language** menus. With *🖥 Show on all Spaces* on, these three menus are in Raspberry's icon on the right of the menu bar instead. Every switch mentioned on this page is in Actions.
 6. **Moving from macOS 15 to macOS 26 or later.** Do this **before** you upgrade the system:
    1. Install and open Raspberry on macOS 15.
    2. Choose *Actions › ▶️ Back up Launchpad groups to Raspberry*.
@@ -285,7 +293,7 @@ https://github.com/user-attachments/assets/e783b225-b88b-4d3e-8642-3202b0f5c1cd
 1. Coming from v0.0.18 or earlier, install by hand once; from then on the update is one click.
 2. Save your arrangement now and then with *🗂️ Backup current groups*.
 3. *Move to the trash can* moves the app itself to the Trash. *Hide in Raspberry* only stops showing it.
-4. With *🖥 Show on all Spaces* on, Raspberry starts without its Dock icon for a moment and shows it once its windows are ready. That is intended.
+4. With *🖥 Show on all Spaces* on, the Raspberry in the Dock only wakes Raspberry: it has no "running" dot and no *Quit*. Quit from Raspberry's icon in the menu bar. When Raspberry is not running yet, the Dock icon bounces until the launcher appears.
 
 ## Q&A
 
@@ -314,6 +322,30 @@ If you like Raspberry, a Star or an Issue helps. Raspberry is free; if you want 
 </p>
 
 ## Versions
+
+### v1.0.0
+
+A big update (v0.0.21 was never released; everything of it is here).
+
+New:
+
+1. With *Show on all Spaces* on, Raspberry opens from the Dock right where you are, over full-screen apps too: the Raspberry in the Dock only wakes it, and its menus (with *Quit Raspberry*) are in a menu-bar icon.
+2. *Actions › 🎨 Menu-bar icon*: Colourful / Black and white. *Actions › 🖼 Dock icon*: Classic / Glass (with a one-time step if Raspberry is already in the Dock). With no Raspberry in the Dock, opening it adds it there (*Actions › 📌 Add to Dock automatically*, ticked by default).
+3. *Actions › ▦ Rows and columns*: 4–12 columns, 3–8 rows; sizes that do not fit are greyed out; icons can shrink to 64 points.
+4. *Start on login* opens Raspberry where it really is, in the background.
+5. Only one Raspberry runs; opening it again brings up the launcher.
+6. A system notification when a new version is out; no daily check any more.
+7. An *Edit* menu (Cut / Copy / Paste; PopClip can take selected text); small windows open over the launcher; an error log in Application Support.
+8. 29 tools for AI apps (new: `update_grid_size`, `get_launch_at_login`, `set_launch_at_login`; `update_setting` also switches the menu-bar and Dock icons).
+
+Fixed:
+
+1. With *Show on all Spaces* on, Raspberry still jumped back from full-screen apps (the strip over the menu bar was only on the ordinary desktop, and macOS takes you back whenever the Dock icon of a running app is clicked).
+2. After a while with *Show on all Spaces* on, opening from an ordinary desktop first jumped to a full-screen app's Space; the launcher is now a panel that is put back on the Space you are looking at.
+3. With *Show on all Spaces* on, after the launcher had been hidden for a long time, opening Raspberry could show only the strip over the menu bar (the system had taken the hidden launcher off every Space, and such a window is not drawn); it now comes up all the same, and so do the small windows.
+4. With the launcher up, a change of resolution kept the old wallpaper.
+5. While hidden, the launcher is laid out in the background for a new resolution, Dock or screen; if it still has to move while showing, it slides in 0.3 s instead of jumping.
+6. The files of groups and order are written in one step and can no longer be left broken; an unreadable one is kept beside it and Raspberry starts normally.
 
 ### v0.0.20
 

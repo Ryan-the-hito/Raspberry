@@ -1420,10 +1420,14 @@ def apply_window_liquid_glass(widget, radius, inset=0.0, dark=None, tint=None, k
         return False
     glass = getattr(widget, '_broccoli_window_glass', None)
     if glass is not None and glass.superview() is not None:
-        appearance = _ns_appearance(dark)
-        if appearance is not None:
-            glass.setAppearance_(appearance)
-        return True
+        if _window_glass_on_this_window(widget, glass):
+            appearance = _ns_appearance(dark)
+            if appearance is not None:
+                glass.setAppearance_(appearance)
+            return True
+        # 2026-12-07: closing a window takes its native window down (QWindow.close) and the next show makes a new
+        # one; the glass had stayed with the old one, so About / Check for Updates came back without their card.
+        _drop_window_glass(widget, glass)
     window = _broccoli_own_ns_window(widget)
     if window is None:
         return False
@@ -1459,7 +1463,7 @@ def apply_window_liquid_glass(widget, radius, inset=0.0, dark=None, tint=None, k
             if shadow is not None:
                 shadow.update(glass.frame(), radius)
                 widget._broccoli_window_glass_shadow = shadow
-                _WindowGlassFollower(widget, glass, shadow, radius)
+                widget._broccoli_window_glass_follower = _WindowGlassFollower(widget, glass, shadow, radius)
     except Exception:
         logging.exception('Applying Liquid Glass to %s failed.', type(widget).__name__)
         return False
@@ -1467,6 +1471,41 @@ def apply_window_liquid_glass(widget, radius, inset=0.0, dark=None, tint=None, k
     widget._liquid_glass_active = True
     widget.update()
     return True
+
+
+def _window_glass_on_this_window(widget, glass) -> bool:
+    """Is the window glass in the widget's current native window (and not in one Qt has since taken down)?"""
+    try:
+        container = objc.objc_object(c_void_p=int(widget.winId())).superview()
+        holder = glass.superview()
+        return container is not None and holder is not None and objc.pyobjc_id(holder) == objc.pyobjc_id(container)
+    except Exception:
+        return True   # cannot tell: keep it as it is
+
+
+def _drop_window_glass(widget, glass):
+    """Take the glass of a native window Qt has replaced off (with its soft shadow and the shadow's follower)."""
+    follower = getattr(widget, '_broccoli_window_glass_follower', None)
+    if follower is not None:
+        try:
+            widget.removeEventFilter(follower)
+            follower.deleteLater()
+        except Exception:
+            pass
+        widget._broccoli_window_glass_follower = None
+    shadow = getattr(widget, '_broccoli_window_glass_shadow', None)
+    if shadow is not None:
+        try:
+            shadow.remove()
+        except Exception:
+            pass
+        widget._broccoli_window_glass_shadow = None
+    try:
+        glass.removeFromSuperview()
+    except Exception:
+        pass
+    widget._broccoli_window_glass = None
+    widget._liquid_glass_active = False
 
 
 if AppKit is not None and objc is not None:

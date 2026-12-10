@@ -3,9 +3,10 @@
 
 block_cipher = None
 
-# Last synced from the source folder 2026-12-04: Raspberry/pro/Raspberry_v1.0.0new3 (a launcher the system took off every Space while it
-# was hidden opens all the same; + raspberry_ui.py, app_desktop.py). Nothing new to bundle or to sign.
-# Replaced files: ~/Downloads/Raspberrynew_backup_20261204_1.0.0new3 (before that: …_backup_20261130_1.0.0).
+# Last synced from the source folder 2026-12-09: Raspberry/pro/Raspberry_v1.0.1 (= 1.0.0new7 + the version: automatic backups,
+# the update window as Broccoli's, dragging out of a group, the Dock as this Mac has it, thirteen interface languages).
+# New to bundle: app_backup.py (next to Raspberry.py) and ten more translations (de es fr it pt_BR tr ru th ko zh_TW .qm).
+# Nothing new to sign. Replaced files: ~/Downloads/Raspberrynew_backup_20261209_1.0.1 (before that: …_backup_20261204_1.0.0new3).
 # 1.0.0 is built in two steps: `pyinstaller --clean --noconfirm Raspberry.spec` (→ dist/Raspberry Agent.app), then
 # `./make_raspberry_app.sh dist` (→ dist/Raspberry.app = what is shipped); the signing commands are at the top of
 # make_raspberry_app.sh.
@@ -47,8 +48,11 @@ a = Analysis(
     # Raspberry_desk2.icns = the glass Dock icon (Actions › Dock icon, 2026-11-29; make_raspberry_app.sh also puts it
     # into the Dock tile plug-in)
     datas=[('Raspberry_desk.icns', '.'), ('Raspberry_desk2.icns', '.'), ('Raspberry_menu.png', '.'), ('Raspberry_menu.icns', '.'), ('wechat50.png', '.'), ('wechat20.png', '.'), ('wechat10.png', '.'), ('wechat5.png', '.'), ('alipay50.png', '.'), ('alipay20.png', '.'), ('alipay10.png', '.'), ('alipay5.png', '.'), ('lporg', '.'),
-           # the translations go to Resources/i18n (Raspberry copies that folder out on every start); config.yml is lporg's
-           ('zh_CN.qm', 'i18n'), ('ja_JP.qm', 'i18n'), ('config.yml', '.')],
+           # the translations go to Resources/i18n (Raspberry copies that folder out on every start); config.yml is lporg's.
+           # 2026-12-09: twelve (English has none) — the interface languages of the Language menu
+           ('zh_CN.qm', 'i18n'), ('ja_JP.qm', 'i18n'), ('zh_TW.qm', 'i18n'), ('ko.qm', 'i18n'), ('de.qm', 'i18n'),
+           ('es.qm', 'i18n'), ('fr.qm', 'i18n'), ('it.qm', 'i18n'), ('pt_BR.qm', 'i18n'), ('tr.qm', 'i18n'),
+           ('ru.qm', 'i18n'), ('th.qm', 'i18n'), ('config.yml', '.')],
     # 2026-11-16 (Liquid Glass): glass_kit.py, raspberry_ui.py and smooth_widgets.py lie next to Raspberry.py
     # (the main file imports them).
     hiddenimports=['subprocess', 'AppKit', 'Quartz', 'Foundation', 'objc', 'PyQt6.sip', 'glass_kit', 'raspberry_ui', 'smooth_widgets',
@@ -59,7 +63,10 @@ a = Analysis(
                    # 2026-11-28 (shared Mac parts): app_desktop = start on login, one copy at a time (QLockFile +
                    # QLocalServer from QtNetwork), Dock click, system notifications (pyobjc's UserNotifications,
                    # imported inside functions), the error log; glass_kit now imports numpy (the soft shadow)
-                   'app_desktop', 'PyQt6.QtNetwork', 'UserNotifications', 'numpy'],
+                   'app_desktop', 'PyQt6.QtNetwork', 'UserNotifications', 'numpy',
+                   # 2026-12-04: the automatic backup of the groups and the order (app_backup.py lies next to
+                   # Raspberry.py, the copy shared with Tomato)
+                   'app_backup'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

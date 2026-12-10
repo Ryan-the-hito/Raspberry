@@ -28,8 +28,11 @@ SETTINGS = {
     'traditional_mode': ('traditional_mode_action', 'One click opens, a click on an empty spot closes.'),
     'new_keyboard_navigation': ('new_keyboard_mode_action', 'The newer arrow-key navigation.'),
     'clear_search_when_closing': ('clear_search_on_close_action', 'Empty the search box when the launcher closes.'),
-    'always_show_dock': ('show_dock_action', 'Keep the Dock showing while the launcher is open.'),
-    'always_hide_dock': ('always_hide_dock_action', 'Keep the Dock hidden, also while the launcher is closed.'),
+    # both off (the default since 2026-12-08): the Dock stays as this Mac has it; switching one off again gives that back
+    'always_show_dock': ('show_dock_action', 'Keep the Dock showing while the launcher is open. With this and '
+                         'always_hide_dock both off (the default) the Dock stays as this Mac has it set.'),
+    'always_hide_dock': ('always_hide_dock_action', 'Keep the Dock hidden, also while the launcher is closed. With this and '
+                         'always_show_dock both off (the default) the Dock stays as this Mac has it set.'),
     'start_on_login': ('action10', 'Start Raspberry when you log in.'),
     # Actions › Menu-bar icon (2026-11-29): two to choose from, given here as one switch
     'colourful_menu_bar_icon': ('menu_bar_icon_colour_action', 'The menu-bar icon (there with Show on all Spaces on) is '
@@ -188,17 +191,27 @@ class _Tools:
                          'places_per_page': int(win.items_per_page),
                          'columns_choices': list(self.ns['GRID_COLS_CHOICES']), 'rows_choices': list(self.ns['GRID_ROWS_CHOICES'])},
                 'show_on_all_spaces': bool(win.all_spaces_action.isChecked()),
+                # 2026-12-09: thirteen interface languages + "System Language" (chosen = what the menu has ticked,
+                # in_use = what this run shows; they differ until the next start)
+                'language': {'chosen': self.ns['read_ui_language_setting'](),
+                             'in_use': self.ns['RASPBERRY_UI_LANGUAGE_CODE'],
+                             'choices': ['system'] + list(self.ns['RASPBERRY_UI_LANGUAGE_CODES'])},
                 'note': 'show_on_all_spaces and the language can only be changed in the menus (they restart the launcher).',
                 'version': self.ns['VERSION']}
 
     def list_backups(self, a):
         folder = self.ns['BACKUPS_DIR']
+        automatic = self.ns['AUTO_BACKUPS_DIR']     # one a day when something changed, the newest 20 kept (2026-12-04)
         try:
-            names = sorted((n for n in os.listdir(folder) if os.path.isdir(os.path.join(folder, n))), reverse=True)
+            names = sorted((n for n in os.listdir(folder) if os.path.isdir(os.path.join(folder, n))
+                            and os.path.join(folder, n) != automatic), reverse=True)
         except OSError:
             names = []
         return {'folder': folder, 'backups': names[:50],
-                'note': 'Restoring one is done in Raspberry: Actions › Restore backups (it restarts Raspberry).'}
+                'automatic_folder': automatic,
+                'automatic_backups': [one['name'] for one in self.ns['app_backup'].listing(automatic)],
+                'note': 'Restoring one is done in Raspberry: Actions › Restore backups (it restarts Raspberry); '
+                        'an automatic one is picked in the folder "Automatic" there.'}
 
     # ---- opening
     def open_app(self, a):
@@ -644,7 +657,8 @@ class _Tools:
             ('list_hidden_apps', 'The apps the user chose not to show in Raspberry.', obj(), self.list_hidden_apps, 'read'),
             ('get_settings', "Raspberry's switches (on / off), whether the launcher is open, the number of pages.",
              obj(), self.get_settings, 'read'),
-            ('list_backups', 'The backups of groups and order that exist (newest first).', obj(), self.list_backups, 'read'),
+            ('list_backups', 'The backups of groups and order that exist (newest first): the ones made by hand, and the automatic ones '
+             '(one a day when something changed, the newest 20 kept).', obj(), self.list_backups, 'read'),
             ('open_app', 'Opens (launches) an app, as a click on its icon does.', obj({'app': _APP}, ['app']), self.open_app, 'read'),
             ('update_launcher_window', 'Opens or closes the full-screen launcher, and / or puts text in its search box '
                                        '(empty text clears the search), turns to a page (1 = first), opens a '

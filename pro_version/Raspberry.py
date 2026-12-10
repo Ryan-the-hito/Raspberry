@@ -23,6 +23,7 @@ import yaml
 import json
 import time
 import app_desktop      # the Mac parts every app of the family has (shared/app_desktop.py, 2026-11-28)
+import app_backup       # the automatic backup of the groups and the order (the copy shared with Tomato, 2026-12-04)
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QGridLayout, QPushButton, QLineEdit, QMenu, QLabel, QHBoxLayout, QSizePolicy, QMenuBar, QMessageBox, QFileDialog, QGraphicsOpacityEffect, QGraphicsDropShadowEffect, QDialog, QTextEdit, QToolButton, QProgressBar, QSlider, QWidgetAction, QInputDialog, QSystemTrayIcon
 )
@@ -190,7 +191,29 @@ ALIAS_NAME_MAP_FILE = data_path('alias_names.json')
 LANG_FILE = setting_path('lang')
 HIDDEN_APPS_FILE = data_path('hidden_apps.json')
 PAGES_FILE = data_path('pages.json')      # with separate pages: which page each icon is on
-VERSION = "1.0.0"       # Ryan 2026-11-30: 「版本号升级到 1.0.0，这是一个大更新」
+
+# The automatic backup (2026-12-04, Ryan: "现在的分组排序，最好加一个自动备份的功能"): the groups, the order and the
+# names as a folder in Backups/Automatic — at most one a day, only when something changed since the last one,
+# the newest 20 kept (app_backup.py has the rules). The same files, under the same names, as the menu's
+# "Backup current groups", so "Restore backups" reads one like any other; the icon pictures are left out
+# (a cache: made again). The backups made from the menu stay where they are and are never removed.
+AUTO_BACKUPS_DIR = os.path.join(BACKUPS_DIR, 'Automatic')
+
+
+def backup_data_files() -> list:
+    """The files a backup holds (the menu's backup adds the icon pictures). With separate pages: also which
+    page each icon is on."""
+    return [GROUPS_FILE, APP_ORDER_FILE, APP_PATHS_FILE, MAIN_ORDER_FILE, DISPLAY_NAME_MAP_FILE,
+            ALIAS_NAME_MAP_FILE, HIDDEN_APPS_FILE, PAGES_FILE]
+
+
+def _automatic_backup_when_due():
+    return app_backup.files_backup(backup_data_files(), AUTO_BACKUPS_DIR)
+
+
+AUTO_BACKUP = app_backup.Checker(_automatic_backup_when_due, name='raspberry-backup')
+
+VERSION = "1.0.1"       # 2026-12-09: 1.0.0 was released on 12-05; new4–new7 came after (Ryan: 「raspberry 这边打包检查」)
 NAME = 'Raspberry'      # one Raspberry now: no "Pro" in any name (Ryan 2026-11-18)
 
 os.environ["QT_QUICK_BACKEND"] = "metal"
@@ -527,29 +550,81 @@ for item in source_dir.iterdir():
         shutil.copy2(item, target_item)
 
 
-def load_translation(app, lang: str = None):
-    """
-    lang: "system" -> 跟随系统；"en", "zh_CN", "ja_JP"…
-    """
-    if lang is None or lang == "system":
-        lang = QLocale.system().name()           # 例如 "zh_CN"
+# The interface languages (style book 5.7.16, the same in every app of the family; Raspberry 2026-12-09, Ryan: 「参考
+# broccoli 的多语言，新增所有的语言版本」): thirteen, in the order of the menu Ryan showed, each by its own name; the code
+# is also the name of the translation file (i18n/<code>.qm). "System Language" stands above them.
+RASPBERRY_UI_LANGUAGES = [('de', 'Deutsch'), ('en', 'English'), ('es', 'Español'), ('fr', 'Français'),
+                          ('it', 'Italiano'), ('pt_BR', 'Português (Brasil)'), ('tr', 'Türkçe'), ('ru', 'Русский'),
+                          ('th', 'ไทย'), ('ko', '한국어'), ('ja_JP', '日本語'), ('zh_CN', '简体中文'),
+                          ('zh_TW', '繁體中文')]
+RASPBERRY_UI_LANGUAGE_CODES = tuple(code for code, _label in RASPBERRY_UI_LANGUAGES)
+RASPBERRY_UI_LANGUAGE = 'system'    # what is chosen in the Language menu: 'system' or a code (set by load_translation)
+RASPBERRY_UI_LANGUAGE_CODE = 'en'   # the language the interface is really in (set by load_translation)
 
-    # 1) Qt 自带的翻译（对话框按钮等）
+
+def ui_language_code_for_locale(name: str, traditional: bool = False) -> str:
+    """One of RASPBERRY_UI_LANGUAGE_CODES for a system locale name ('de_AT', 'zh_Hant_HK', 'pt_PT' …): Traditional
+    Chinese for Taiwan / Hong Kong / Macao or a Traditional script, the Brazilian Portuguese for every Portuguese,
+    English for a language Raspberry has no translation for."""
+    parts = str(name or '').replace('-', '_').split('_')
+    language = parts[0].lower()
+    if language == 'zh':
+        rest = {part.lower() for part in parts[1:]}
+        return 'zh_TW' if traditional or rest & {'tw', 'hk', 'mo', 'hant'} else 'zh_CN'
+    code = {'ja': 'ja_JP', 'pt': 'pt_BR'}.get(language, language)
+    return code if code in RASPBERRY_UI_LANGUAGE_CODES else 'en'
+
+
+def resolve_ui_language_code(setting: str) -> str:
+    """The language really in use: the one chosen, or with "System Language" the Mac's (English when the Mac's
+    language is not one of the thirteen)."""
+    setting = str(setting or '').strip()
+    if setting in RASPBERRY_UI_LANGUAGE_CODES:
+        return setting
+    try:
+        locale = QLocale.system()
+        return ui_language_code_for_locale(locale.name(), locale.script() == QLocale.Script.TraditionalHanScript)
+    except Exception:
+        return 'en'
+
+
+def read_ui_language_setting() -> str:
+    """The choice in the Language menu: 'system' (also when nothing was chosen yet) or one of the codes."""
+    try:
+        value = Path(LANG_FILE).read_text(encoding='utf-8').strip()
+    except Exception:
+        return 'system'
+    return value if value in RASPBERRY_UI_LANGUAGE_CODES else 'system'
+
+
+_RASPBERRY_TRANSLATORS = []     # kept alive here: Qt does not own them
+
+
+def load_translation(app, lang: str = None):
+    """lang: 'system' (the Mac's language) or one of RASPBERRY_UI_LANGUAGE_CODES. English is the source: nothing
+    to install. Qt's own translation (its dialog buttons) when Qt has one for that language."""
+    global RASPBERRY_UI_LANGUAGE, RASPBERRY_UI_LANGUAGE_CODE
+    RASPBERRY_UI_LANGUAGE = lang if lang in RASPBERRY_UI_LANGUAGE_CODES else 'system'
+    code = resolve_ui_language_code(lang)
+    RASPBERRY_UI_LANGUAGE_CODE = 'en'
+    if code == 'en':
+        return
     qt_trans = QTranslator(app)
     qt_translations_path = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
-    if qt_trans.load("qt_" + lang, qt_translations_path):
+    if qt_trans.load("qt_" + code, qt_translations_path):
         app.installTranslator(qt_trans)
-
-    # 2) 程序自己的翻译
+        _RASPBERRY_TRANSLATORS.append(qt_trans)
     app_trans = QTranslator(app)
     search_paths = [
         Path(BasePath) / "translations",                       # 打包资源
         Path.home() / "Library/Application Support/com.ryanthehito.raspberry/Resources/i18n"
     ]
     for p in search_paths:
-        qm_file = p / f"{lang}.qm"
+        qm_file = p / f"{code}.qm"
         if qm_file.exists() and app_trans.load(str(qm_file)):
             app.installTranslator(app_trans)
+            _RASPBERRY_TRANSLATORS.append(app_trans)
+            RASPBERRY_UI_LANGUAGE_CODE = code     # the language the interface is in (the update notes follow it)
             break
 
 
@@ -2290,13 +2365,20 @@ class AppButton(QPushButton):
         window = self.main_window
         # in the main grid: the lists of groups come in at both sides for as long as the icon is held
         rails = window is not None and self.parent_group is None and hasattr(window, 'show_drag_rails')
+        # in an open group (Ryan 2026-12-08): the lists come in once the icon leaves the panel; the band above /
+        # below it puts the app back on the main screen (GroupDragOut)
+        out = bool(window is not None and self.parent_group is not None and hasattr(window, 'begin_group_drag_out')
+                   and window.begin_group_drag_out(self))
         if rails:
             window.show_drag_rails(self)
         try:
             drag.exec(Qt.DropAction.MoveAction)
         finally:
+            # (only the window from here on: a drop may have laid the grid out again, this button with it)
             if rails:
                 window.hide_drag_rails()
+            if out:
+                window.end_group_drag_out()
 
     def show_context_menu(self, pos):
         menu = QMenu(self)
@@ -2807,6 +2889,12 @@ RAIL_TILE = 44
 RAIL_PAD = 8
 RAIL_RADIUS = 16
 RAIL_MS = 220
+# an app dragged out of an open group (GroupDragOut, Ryan 2026-12-08): the band above / below the panel
+GROUP_OUT_HINT_MS = 300   # held in a band this long: it lights up and says what letting go does (a pass shows nothing)
+GROUP_OUT_GAP = 12        # between the panel / a side list and a band
+GROUP_OUT_RADIUS = 16     # the band's corner (the side list's)
+GROUP_OUT_HINT_H = 36     # the sentence: one glass capsule as tall as the search field (5.5 A), corner 18
+GROUP_OUT_HINT_PAD = 18   # text to the capsule's ends
 ICON_FLY_MS = 380      # an icon flying into / out of a group
 VANISH_MS = 260        # an icon that leaves for good (Trash, a dissolved group) shrinking away
 REFLOW_MS = 300        # the other icons closing up
@@ -3033,7 +3121,7 @@ class DragRail(QWidget):
                 c, arm = tile.center(), side * 0.2
                 painter.drawLine(QPointF(c.x() - arm, c.y()), QPointF(c.x() + arm, c.y()))
                 painter.drawLine(QPointF(c.x(), c.y() - arm), QPointF(c.x(), c.y() + arm))
-                name = self.launcher.new_group_label() if item['kind'] == 'new' else self.launcher.page_label()
+                name = self.launcher.new_group_tile_label() if item['kind'] == 'new' else self.launcher.page_label()
             painter.setPen(QColor(palette['text']))
             text = metrics.elidedText(name, Qt.TextElideMode.ElideRight, self.width() - 14)
             painter.drawText(QRect(rect.left() + 7, rect.top() + 10 + RAIL_TILE + 5, rect.width() - 14, 14),
@@ -3044,6 +3132,182 @@ class DragRail(QWidget):
                 painter.setPen(QColor(palette['secondary']))
                 y = 6 if top else self.height() - 6
                 painter.drawText(QRect(0, y - 6, self.width(), 12), int(Qt.AlignmentFlag.AlignCenter), '⌃' if top else '⌄')
+        painter.end()
+
+
+class GroupOutHint(QWidget):
+    """The sentence in a lit band (GroupDragOut): one glass capsule, as the search field — height 36, corner 18,
+    the text 13 px in the middle. Lets the drag through to the band under it."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._text = ''
+        self.hide()
+
+    def _font(self) -> QFont:
+        font = QFont(self.font())
+        font.setPixelSize(13)
+        return font
+
+    def set_text(self, text):
+        self._text = str(text or '')
+        width = QFontMetrics(self._font()).horizontalAdvance(self._text) + 2 * GROUP_OUT_HINT_PAD
+        self.setFixedSize(int(width), GROUP_OUT_HINT_H)
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        raspberry_ui.under_glass(self, GROUP_OUT_HINT_H / 2.0)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        palette = raspberry_ui.ui_palette()
+        if not raspberry_ui.glass_active(self):          # no system glass: the same capsule, painted
+            radius = self.height() / 2.0
+            painter.setPen(QPen(palette['border'], 1.0))
+            painter.setBrush(palette['capsule'])
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
+        painter.setFont(self._font())
+        painter.setPen(QColor(palette['text']))
+        painter.drawText(self.rect(), int(Qt.AlignmentFlag.AlignCenter), self._text)
+        painter.end()
+
+
+class GroupDragOut(QWidget):
+    """An app dragged out of an open group (Ryan 2026-12-08: 「如果都没有选择组别，移动到上下一定的区域内的话，可以让它
+    显示出一个小的信息框，显示说移动到这个地方就是放回主界面」). A clear sheet over the launcher, under the panel and the
+    side lists, there only while the icon is held:
+      - the icon leaves the panel → the side lists come in (show_drag_rails(from_group=…)) and stay until it is let go;
+      - held in the band above or below the panel (between the side lists) for GROUP_OUT_HINT_MS → the band takes the
+        accent colour (as a side list's highlighted row) and a glass capsule in it says what letting go does;
+      - let go while that shows → the app goes back to the main screen, at the end of its apps (the right-click's
+        "Put it back to the main interface"); let go anywhere else here, or before it shows → nothing."""
+
+    def __init__(self, launcher):
+        super().__init__(launcher)
+        self.launcher = launcher
+        self.setAcceptDrops(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.app_info = None
+        self.group = None
+        self._rails_out = False
+        self._band = None          # the band under the icon (QRect), lit or not yet
+        self._lit = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(GROUP_OUT_HINT_MS)
+        self._timer.timeout.connect(self._light)
+        self.hint = GroupOutHint(self)
+        self.hide()
+
+    def begin(self, app_info, group):
+        self.app_info, self.group = app_info, group
+        self._rails_out = False
+        self._set_band(None)
+        self.setGeometry(self.launcher.rect())
+        self.show()
+        panel = self.launcher.group_widget
+        if panel is not None:
+            self.stackUnder(panel)
+
+    def end(self):
+        self._timer.stop()
+        self._set_band(None)
+        self.app_info = self.group = None
+        self.hide()
+
+    def lit(self) -> bool:
+        return self._lit
+
+    def band(self):
+        return QRect(self._band) if self._band is not None else None
+
+    # ── the drag ──
+    def _ours(self, event) -> bool:
+        data = event.mimeData()
+        return bool(self.app_info is not None and data.hasText() and data.text() == self.app_info.get('path'))
+
+    def _follow(self, pos) -> bool:
+        """The icon is at `pos`: the side lists, the band. True when letting go here does something."""
+        panel = self.launcher.group_widget
+        if panel is None or panel.geometry().contains(pos):
+            self._set_band(None)
+            return False
+        if not self._rails_out:
+            self._rails_out = True
+            self.launcher.show_drag_rails(from_group=self.group)
+        self._set_band(next((band for band in self.launcher.group_out_bands() if band.contains(pos)), None))
+        return self._lit
+
+    def dragEnterEvent(self, event):
+        if not self._ours(event):
+            event.ignore()
+            return
+        event.acceptProposedAction()       # (always: the moves after it come here)
+        self._follow(event.position().toPoint())
+
+    def dragMoveEvent(self, event):
+        if self._follow(event.position().toPoint()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self._set_band(None)
+        event.accept()
+
+    def dropEvent(self, event):
+        lit, app_info, group = self._lit, self.app_info, self.group
+        pos = event.position().toPoint()
+        self._set_band(None)
+        if not lit or app_info is None or group is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.launcher.move_app_out_of_group(app_info, group, start_rect=QRect(pos.x() - 32, pos.y() - 32, 64, 64))
+
+    # ── the band ──
+    def _set_band(self, band):
+        if band is None and self._band is None:
+            return
+        if band is not None and self._band is not None and band == self._band:
+            return
+        self._band = QRect(band) if band is not None else None
+        self._timer.stop()
+        if self._lit:
+            self._lit = False
+            self.hint.hide()
+            self.update()
+        if self._band is not None:
+            self._timer.start()
+
+    def _light(self):
+        if self._band is None:
+            return
+        self._lit = True
+        self.hint.set_text(QCoreApplication.translate('LaunchpadWindow', 'Let go to put it back on the main screen'))
+        centre = self._band.center()
+        self.hint.move(centre.x() - self.hint.width() // 2, centre.y() - self.hint.height() // 2)
+        self.hint.show()
+        self.hint.raise_()
+        self.update()
+
+    def paintEvent(self, event):
+        if not self._lit or self._band is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        wash = QColor(raspberry_ui.accent_color())
+        wash.setAlpha(60 if raspberry_ui.ui_palette()['dark'] else 46)   # a side list's highlighted row
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(wash)
+        painter.drawRoundedRect(QRectF(self._band), GROUP_OUT_RADIUS, GROUP_OUT_RADIUS)
         painter.end()
 
 
@@ -4076,6 +4340,14 @@ class MainContentWidget(QWidget):
         self.content_layout.setContentsMargins(0, top, 0, bottom)
         grid_margins = self.grid_layout.contentsMargins()
         self.grid_layout.setContentsMargins(left, grid_margins.top(), right, grid_margins.bottom())
+        # the search and the page dots: in the middle between the same margins as the icons (a Dock at one side
+        # makes its margin wider: they move with the icons; Ryan 2026-12-08)
+        shift_left, shift_right = max(0, left - right), max(0, right - left)
+        for row in (getattr(self, 'search_layout', None), getattr(self, 'page_indicator', None)):
+            if row is not None:
+                row.setContentsMargins(shift_left, 0, shift_right, 0)
+        if getattr(self, 'page_indicator_widget', None) is not None:
+            self.page_indicator_widget.updateGeometry()    # its width changes with them: the column hears it now
 
     def content_margins(self):
         m = self.content_layout.contentsMargins()
@@ -4113,6 +4385,7 @@ class MainContentWidget(QWidget):
         self.search_widget.setStyleSheet('''background-color: transparent;''')
         self.search_widget.setLayout(search_layout)
         self.search_widget.setFixedHeight(40)
+        self.search_layout = search_layout     # (its side margins: set_content_margins)
 
         self.grid_widget = AppGridWidget()
         self.grid_layout = QGridLayout(self.grid_widget)
@@ -4445,6 +4718,16 @@ class LaunchpadWindow(QWidget):
             self._always_hide_dock = False
             self.always_hide_dock_action.setChecked(False)
             self.write_always_hide_dock_setting(False)
+        # neither switched on (the default since 2026-12-08): the Dock is left as the person has it. What they had
+        # before one of the two first changed it is kept here, and given back when both are off again
+        self._dock_before_file = setting_path("dock_autohide_before")
+        # the Dock's size can change while the launcher is up (Ryan 2026-12-08: 「dock 的高度（宽度）是会动态变化
+        # 的」 — a fuller Dock gets smaller icons, the person drags its size): the system says so
+        # (availableGeometryChanged → _recheck_dock); this looks again every second as well, in case that word
+        # does not come
+        self._dock_watch = QTimer(self)
+        self._dock_watch.setInterval(1000)
+        self._dock_watch.timeout.connect(self._recheck_dock)
         # every Space (as Broccoli's "Show on all Spaces"; Ryan 2026-11-19)
         self.all_spaces_action = QAction(self.tr("🖥 Show on all Spaces"), self)
         self.all_spaces_action.setCheckable(True)
@@ -4581,14 +4864,19 @@ class LaunchpadWindow(QWidget):
 
         # Add Language Menu
         self.lang_menu = self.menu_bar.addMenu(self.tr("Language"))
-
-        for code, label in [("en", "English"),
-                            ("zh_CN", "简体中文"),
-                            ("ja_JP", "日本語")]:
+        # "System Language" first, a separator, then the thirteen languages by their own names; the one chosen has
+        # the tick (style book 5.7.16; Ryan 2026-12-09: 「参考 broccoli 的多语言，新增所有的语言版本」)
+        self.lang_actions = {}
+        for code, label in [("system", self.tr("System Language")), ("", "")] + RASPBERRY_UI_LANGUAGES:
+            if not code:
+                self.lang_menu.addSeparator()
+                continue
             act = QAction(label, self)
             act.setCheckable(True)
+            act.setChecked(code == RASPBERRY_UI_LANGUAGE)
             act.triggered.connect(lambda _, c=code: self.change_language(c))
             self.lang_menu.addAction(act)
+            self.lang_actions[code] = act
         # Edit (Cut / Copy / Paste) as in every app of the family: tools like PopClip look for it
         glass_kit.install_edit_menu(self.menu_bar)
         # "Show on all Spaces" on: Raspberry has no Dock icon at all (the Dock shows a small shell app that only
@@ -4625,6 +4913,7 @@ class LaunchpadWindow(QWidget):
         self._page_slide = PageSlide(self, self.main_content.grid_widget)
         self._flyers = []     # icons on their way into / out of a group
         self._drag_rails = []  # the lists at the two sides while an icon is dragged
+        self._group_drag_out = None   # the sheet that follows an icon dragged out of an open group (GroupDragOut)
         self._entrance = None
         self._reflow = []     # icons sliding to their new places
 
@@ -4968,6 +5257,10 @@ class LaunchpadWindow(QWidget):
         layout = self.main_content.content_layout
         self.main_content.set_content_margins(raspberry_ui.content_margins(insets))
         layout.activate()
+        # the search's row and the dots' row are laid out now as well (else only at the next turn of the event loop):
+        # the glide reads where they end — the dots once slid to their old place (2026-12-08, real screen)
+        for row in (self.main_content.search_layout, self.main_content.page_indicator):
+            row.activate()
         if self.isVisible():
             def work():
                 # compact: its gap follows the grid's height, and its own side margins were just reset
@@ -5109,7 +5402,7 @@ class LaunchpadWindow(QWidget):
         geometry = raspberry_ui.system_screen_rect(screen)     # the system's size: Qt's can lag behind
         self.backdrop.warm(geometry)
         # the insets the opening will use: none when the launcher hides the Dock (showEvent)
-        insets = raspberry_ui.dock_insets(geometry) if getattr(self, '_force_show_dock', False) else (0, 0, 0)
+        insets = raspberry_ui.dock_insets(geometry) if self.dock_mode() != 'hide' else (0, 0, 0)
         if (geometry == self.geometry() and geometry == getattr(self, '_laid_out_for', None)
                 and tuple(int(v) for v in insets) == tuple(self._dock_insets)):
             if getattr(self, '_prefit_rechecks', 0) > 0:     # Qt may not know the new size yet
@@ -5188,7 +5481,7 @@ class LaunchpadWindow(QWidget):
             if key is not None and button.isVisible():
                 icons[key] = QRect(button.geometry())
         content = self.main_content
-        pieces = {'search': self._glide_place(content.search_widget), 'dots': self._glide_place(content.page_indicator_widget)}
+        pieces = {'search': self._glide_place(content.search_bar), 'dots': self._glide_place(content.dots)}
         panel = self.group_widget
         panel_before = None
         if panel is not None and panel.isVisible() and not panel.is_morphing():
@@ -5269,7 +5562,7 @@ class LaunchpadWindow(QWidget):
             moving.append(anim)
         # the search and the page dots (their glass follows their moves)
         content = self.main_content
-        for name, widget in (('search', content.search_widget), ('dots', content.page_indicator_widget)):
+        for name, widget in (('search', content.search_bar), ('dots', content.dots)):
             old = pieces.get(name)
             now = self._glide_place(widget)
             if old is None or old.topLeft() == now.topLeft():
@@ -5999,20 +6292,31 @@ class LaunchpadWindow(QWidget):
         return QCoreApplication.translate('LaunchpadWindow', "Page %1").replace('%1', str(number + 1))
 
     def new_group_label(self) -> str:
+        """The name a new group gets (the same words as the menu item "🆕 New group")."""
         return QCoreApplication.translate('AppButton', '🆕 New group').replace('🆕', '').strip()
 
-    def drag_rail_items(self, side, dragging_group=False):
+    def new_group_tile_label(self) -> str:
+        """The name under the "+" at the end of the side list: 58 points at 10 px. A language whose "New group" is
+        longer says only "New" there (style book 5.7.16: shortened first; 2026-12-09)."""
+        return QCoreApplication.translate('LaunchpadWindow', 'New group')
+
+    def drag_rail_items(self, side, dragging_group=False, from_group=None):
         """What a side's list holds. The groups, in the grid's order, then "new group" — on both sides,
         unless every page keeps its own icons: then the right side lists the pages (drop = to the
-        front of that page's apps), then "new page"."""
+        front of that page's apps), then "new page". `from_group`: the icon comes out of that open group
+        — it is not in its own list (Ryan 2026-12-08)."""
         if side > 0 and self._separate_now():
             return [{'kind': 'page', 'page': number} for number in range(self.total_pages())] + [{'kind': 'newpage'}]
         if dragging_group:       # a group does not go into a group: no list of groups
             return []
-        return [{'kind': 'group', 'group': g} for g in self.groups_in_display_order()] + [{'kind': 'new'}]
+        return ([{'kind': 'group', 'group': g} for g in self.groups_in_display_order() if g is not from_group]
+                + [{'kind': 'new'}])
 
-    def show_drag_rails(self, app_btn=None, dragging_group=False):
-        if self.group_widget is not None and self.group_widget.isVisible():
+    def show_drag_rails(self, app_btn=None, dragging_group=False, from_group=None):
+        """The lists at the two sides. While a group is open only for an icon dragged out of it (`from_group`):
+        then they also keep clear of the panel where the margin allows."""
+        panel = self.group_widget if (self.group_widget is not None and self.group_widget.isVisible()) else None
+        if panel is not None and from_group is None:
             return
         if not self._drag_rails:
             self._drag_rails = [DragRail(self, -1), DragRail(self, +1)]
@@ -6020,14 +6324,24 @@ class LaunchpadWindow(QWidget):
         top = grid.mapTo(self, QPoint(0, 0)).y()
         margins = self.main_content.content_margins()
         for rail in self._drag_rails:
-            rail.set_items(self.drag_rail_items(rail.side, dragging_group))
+            rail.set_items(self.drag_rail_items(rail.side, dragging_group, from_group))
             if not rail.items:
                 rail.hide()
                 continue
             height = min(rail.content_height(), grid.height())
-            room = margins.left() if rail.side < 0 else margins.right()
-            inset = max(4, (room - RAIL_WIDTH) // 2)
+            # in the middle of the margin the Dock leaves free (a Dock at that side is above the launcher: a
+            # list under it could not be seen or reached; Ryan 2026-12-08)
+            dock = self._dock_insets[0] if rail.side < 0 else self._dock_insets[2]
+            room = (margins.left() if rail.side < 0 else margins.right()) - dock
+            inset = dock + max(4, (room - RAIL_WIDTH) // 2)
             x = inset if rail.side < 0 else self.width() - inset - RAIL_WIDTH
+            if panel is not None:
+                box = panel.geometry()
+                if rail.side < 0:
+                    x = max(self._dock_insets[0] + 4, min(x, box.left() - GROUP_OUT_GAP - RAIL_WIDTH))
+                else:
+                    x = min(self.width() - self._dock_insets[2] - 4 - RAIL_WIDTH,
+                            max(x, box.right() + 1 + GROUP_OUT_GAP))
             rail.place(QPoint(x, top + (grid.height() - height) // 2), height)
             rail.slide_in()
 
@@ -6045,14 +6359,97 @@ class LaunchpadWindow(QWidget):
                                       kind='group')
             return
         app_info = next((a for a in self.apps if a['path'] == app_path), None)
+        from types import SimpleNamespace
+        start = QRect(where.x() - 32, where.y() - 32, 64, 64)
+        panel = self.group_widget if (self.group_widget is not None and self.group_widget.isVisible()) else None
+        if app_info is not None and panel is not None and app_info in panel.group['apps']:
+            self.rail_drop_from_group(app_info, panel.group, item, start)
+            return
         if app_info is None or any(app_info in g['apps'] for g in self.groups):
             return
         if item['kind'] in ('page', 'newpage'):
             self.move_app_to_page(app_info, item['page'] if item['kind'] == 'page' else self.total_pages())
             return
-        from types import SimpleNamespace
-        start = QRect(where.x() - 32, where.y() - 32, 64, 64)
         self.combine_app_to_group(SimpleNamespace(app_info=app_info), item.get('group'), start_rect=start)
+
+    def rail_drop_from_group(self, app_info, group, item, start):
+        """An app dragged out of the open group and let go on a side list (Ryan 2026-12-08): another group → into
+        it; "new group" → out of this group into a new one; a page / "new page" → out of the group, to the front
+        of that page. The panel stays open with what is left in it."""
+        from types import SimpleNamespace
+        if item['kind'] == 'group':
+            self.move_app_to_group(SimpleNamespace(app_info=app_info), item['group'], start_rect=start)
+        elif item['kind'] == 'new':
+            self.combine_app_to_group(SimpleNamespace(app_info=app_info), None, start_rect=start)
+            if self.group_widget is not None and self.group_widget.group is group:
+                self.group_widget.display_apps_animated(group['apps'], self.group_widget.current_page)
+        elif item['kind'] in ('page', 'newpage'):
+            self.move_app_from_group_to_page(app_info, group, item['page'] if item['kind'] == 'page'
+                                             else self.total_pages(), start_rect=start)
+
+    def move_app_from_group_to_page(self, app_info, group, page, start_rect=None):
+        """Out of the group onto a page of the main screen, in front of that page's other apps (every page keeps
+        its own icons). `page` one past the last: a new page."""
+        if not self.pages_are_separate() or app_info not in group['apps']:
+            return False
+        group['apps'].remove(app_info)
+        group['icon'] = create_group_icon(group['apps'])
+        save_groups(self.groups)
+        if not any(app_info in g['apps'] for g in self.groups):
+            self.main_order = [(typ, obj) for typ, obj in self.main_order if obj is not app_info]
+            self.main_order.append(('app', app_info))
+            if app_info not in self.filtered_apps:
+                self.filtered_apps.append(app_info)
+            self.move_app_to_page(app_info, page)          # the order is written, the grid laid out again
+        else:
+            self.display_apps(self.filtered_apps, self.current_page)
+        if self.group_widget is not None and self.group_widget.group is group:
+            self.group_widget.display_apps_animated(group['apps'], self.group_widget.current_page)
+        # the icon flies from where it was let go to its place (behind the blur: it melts away as it arrives;
+        # on another page: towards that side)
+        self._settle_grid()
+        target = self._app_button(app_info, in_panel=False)
+        self._fly_icon(app_info, start_rect, self._icon_rect(target) if target is not None else None, fade=True,
+                       side=self._side_of_page('app', app_info))
+        return True
+
+    # ── an icon dragged out of an open group (GroupDragOut) ──
+    def begin_group_drag_out(self, app_btn) -> bool:
+        panel = self.group_widget
+        if panel is None or not panel.isVisible() or app_btn.parent_group is not panel.group:
+            return False
+        if self._group_drag_out is None:
+            self._group_drag_out = GroupDragOut(self)
+        self._group_drag_out.begin(app_btn.app_info, panel.group)
+        return True
+
+    def end_group_drag_out(self):
+        if self._group_drag_out is not None:
+            self._group_drag_out.end()
+        self.hide_drag_rails()
+
+    def group_out_bands(self):
+        """The bands above and below the open panel where letting go puts the app back on the main screen:
+        the room an open group has (not under the menu bar or a Dock that shows), between the side lists, as
+        wide as that and from the room's edge to GROUP_OUT_GAP off the panel. A band too low for the capsule
+        (the panel fills the height) is not offered."""
+        panel = self.group_widget
+        if panel is None or not panel.isVisible():
+            return []
+        room = self.group_available_rect()
+        box = panel.geometry()
+        left, right = room.left(), room.right()
+        for rail in self._drag_rails:
+            if rail.items and rail._showing:
+                if rail.side < 0:
+                    left = max(left, rail._home.x() + RAIL_WIDTH + GROUP_OUT_GAP)
+                else:
+                    right = min(right, rail._home.x() - GROUP_OUT_GAP - 1)
+        bands = []
+        for top, bottom in ((room.top(), box.top() - GROUP_OUT_GAP), (box.bottom() + 1 + GROUP_OUT_GAP, room.bottom() + 1)):
+            if bottom - top >= GROUP_OUT_HINT_H + 8 and right - left >= 200:
+                bands.append(QRect(left, top, right - left + 1, bottom - top))
+        return bands
 
     def combine_app_to_group(self, app_btn, group, start_rect=None):
         start = start_rect if start_rect is not None else self._icon_rect(app_btn)
@@ -6100,9 +6497,9 @@ class LaunchpadWindow(QWidget):
             self._animate_reflow(before)
         self._fly_icon(moved_app, start, landing, fade=not exact, side=self._side_of_page('group', group))
 
-    def move_app_to_group(self, app_btn, target_group):
+    def move_app_to_group(self, app_btn, target_group, start_rect=None):
         # 只允许从组内移动到其他组
-        start = self._icon_rect(app_btn)
+        start = start_rect if start_rect is not None else self._icon_rect(app_btn)
         moved_app = app_btn.app_info
         from_group = None
         for group in self.groups:
@@ -6734,9 +7131,9 @@ class LaunchpadWindow(QWidget):
             return True
         return False
 
-    def move_app_out_of_group(self, app_info, group):
+    def move_app_out_of_group(self, app_info, group, start_rect=None):
         source = self._app_button(app_info, in_panel=True)
-        start = self._icon_rect(source) if source is not None else None
+        start = start_rect if start_rect is not None else (self._icon_rect(source) if source is not None else None)
         # 从 group 里移除
         if app_info in group['apps']:
             group['apps'].remove(app_info)
@@ -6969,15 +7366,18 @@ class LaunchpadWindow(QWidget):
             QTimer.singleShot(800, self._add_to_dock_if_missing)
         self._fitting_at_show = True        # nothing glides while the opening lays itself out
         self.apply_show_on_all_spaces()     # before the window is put on the screen
-        # the Dock: unless it is kept showing, this window hides it in a moment (hide_dock below) → no
-        # room is kept for it; then the real state is read again once the Dock has settled
+        # the Dock: "Always hide Dock" hides it in a moment (hide_dock below) → no room is kept for it;
+        # otherwise room for it as it is now. The real state is read again once the Dock has settled, and
+        # while the launcher is up (its size can change)
         _screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
-        if getattr(self, '_force_show_dock', False) and _screen is not None:
+        if self.dock_mode() != 'hide' and _screen is not None:
             self.apply_dock_insets(geometry=_screen.geometry())
         else:
             self.apply_dock_insets((0, 0, 0))
         for _delay in (350, 900, 1800):
             QTimer.singleShot(_delay, self._recheck_dock)
+        if getattr(self, '_dock_watch', None) is not None:
+            self._dock_watch.start()
         _size_before = self.size()
         self._fitting_at_show = True       # resizeEvent: this opening fits everything itself
         rendered = self.adapt_to_screen()  # 每次 show 都刷新几何
@@ -7023,10 +7423,13 @@ class LaunchpadWindow(QWidget):
             # fitted here, before the window is on the screen (it used to be queued → the old look showed)
             self._refit_open_group()
         self.prepare_icons_for_animation()
-        if getattr(self, '_force_show_dock', False):
+        mode = self.dock_mode()
+        if mode == 'show':
             self.show_dock()
-        else:
+        elif mode == 'hide':
             self.hide_dock()
+        # 'system': the Dock is not touched (Ryan 2026-12-08: 「用户是咋样就是咋样，用户电脑显示就一直显示，用户电脑是
+        # 自动隐藏就自动隐藏」) — before, opening hid it and closing turned auto-hide off, whatever the person had
         QTimer.singleShot(10, self.animate_icons_in)  # 动画延迟触发
         QTimer.singleShot(2000, self.start_background_scan)  # 新增：主UI展示后2秒再扫描一次
 
@@ -7053,7 +7456,9 @@ class LaunchpadWindow(QWidget):
 
     def hideEvent(self, event):
         self.menu_bar_cover.follow()            # gone with the launcher, at once
-        if self._always_hide_dock == False:
+        if getattr(self, '_dock_watch', None) is not None:
+            self._dock_watch.stop()
+        if self.dock_mode() == 'show':
             self.show_dock()
         super().hideEvent(event)
 
@@ -7142,10 +7547,54 @@ class LaunchpadWindow(QWidget):
         self._always_hide_dock = self.always_hide_dock_action.isChecked()
         self.write_always_hide_dock_setting(self._always_hide_dock)
         if self._always_hide_dock:
+            self._remember_own_dock()
             # 互斥：取消 always show
             self._force_show_dock = False
             self.show_dock_action.setChecked(False)
             self.write_show_dock_setting(False)
+            self.hide_dock()
+        else:
+            self._give_back_own_dock()
+        self._recheck_dock()
+
+    def dock_mode(self) -> str:
+        """'show' ("🪟 Always show Dock"), 'hide' ("🌀 Always hide Dock") or 'system' (neither — the default:
+        the Dock stays as the person has it, Ryan 2026-12-08)."""
+        if getattr(self, '_force_show_dock', False):
+            return 'show'
+        if getattr(self, '_always_hide_dock', False):
+            return 'hide'
+        return 'system'
+
+    def _remember_own_dock(self):
+        """One of the two switches is turned on: unless already kept, what the person has now (auto-hide on /
+        off) is written down — the switches change the system's own setting."""
+        path = getattr(self, '_dock_before_file', None)
+        if not path or os.path.exists(path):
+            return
+        now = dock_autohide_now()
+        if now is None:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("1" if now else "0")
+        except Exception:
+            pass
+
+    def _give_back_own_dock(self):
+        """Both switches are off again: the Dock as the person had it before they were turned on (nothing
+        known — e.g. switched on by an older Raspberry —: it stays as it is)."""
+        path = getattr(self, '_dock_before_file', None)
+        if not path or not os.path.exists(path):
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                before = f.read().strip()
+            os.remove(path)
+        except Exception:
+            return
+        if before in ("0", "1"):
+            set_dock_autohide(before == "1")
 
     # def is_dock_hidden(self):
     #     try:
@@ -7710,15 +8159,7 @@ class LaunchpadWindow(QWidget):
         backup_dir.mkdir(parents=True, exist_ok=True)
 
         # 要备份的文件和文件夹
-        files = [
-            Path(GROUPS_FILE),
-            Path(APP_ORDER_FILE),
-            Path(APP_PATHS_FILE),
-            Path(MAIN_ORDER_FILE),
-            Path(DISPLAY_NAME_MAP_FILE),
-            Path(ALIAS_NAME_MAP_FILE),
-            Path(HIDDEN_APPS_FILE),
-        ]
+        files = [Path(one) for one in backup_data_files()]
         icon_cache_src = Path(ICON_CACHE_DIR)
         icon_cache_dst = backup_dir / "icon_cache"
 
@@ -7745,7 +8186,7 @@ class LaunchpadWindow(QWidget):
                 backup_dir = Path(selected_dirs[0])
                 # a backup made before the data moved holds the files under their old names
                 # (".launchpad_groups.json" …), a newer one under today's ("groups.json" …): both restore
-                wanted = [(new, old) for old, new in LEGACY_DATA_FILES[:6]] + [(HIDDEN_APPS_FILE, None)]
+                wanted = [(new, old) for old, new in LEGACY_DATA_FILES[:6]] + [(HIDDEN_APPS_FILE, None), (PAGES_FILE, None)]
                 found = {}
                 for new, old in wanted:
                     for name in (os.path.basename(new), old):
@@ -7775,6 +8216,13 @@ class LaunchpadWindow(QWidget):
                 self.groups = load_groups(self.apps)
                 self.app_dict = {a['path']: a for a in self.apps}
                 self.group_dict = {g['name']: g for g in self.groups}
+                if PAGES_FILE in found:     # with separate pages: the backup's pages, not the ones in memory
+                    try:
+                        with open(PAGES_FILE, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                        self._saved_pages = {k: v for k, v in loaded.items() if isinstance(v, int)} if isinstance(loaded, dict) else {}
+                    except Exception:
+                        logging.exception('The pages of the backup could not be read.')
                 saved_main = load_main_order()
                 self.main_order = []
                 for oid in saved_main:
@@ -7818,10 +8266,16 @@ class LaunchpadWindow(QWidget):
         return False
 
     def change_language(self, code):
-        # 1) 记录到配置
-        cfg_file = Path(LANG_FILE)
-        cfg_file.write_text(code, encoding="utf-8")
-        # 2) 提示用户重启
+        """Written down for the next start (the translation is installed before any window is built); the tick
+        moves at once; "after restart" only when the language in use really changes."""
+        try:
+            Path(LANG_FILE).write_text(code, encoding="utf-8")
+        except OSError:
+            pass
+        for other, action in getattr(self, 'lang_actions', {}).items():
+            action.setChecked(other == code)
+        if resolve_ui_language_code(code) == RASPBERRY_UI_LANGUAGE_CODE:
+            return
         msg = RestartMessageBox(self.tr("Language will apply after restart."),
                                parent=self, buttons=(self.tr("OK"),))
         msg.exec()
@@ -7866,14 +8320,16 @@ class LaunchpadWindow(QWidget):
         self._force_show_dock = self.show_dock_action.isChecked()
         self.write_show_dock_setting(self._force_show_dock)
         if self._force_show_dock:
+            self._remember_own_dock()
             # 互斥：取消 always hide
             self._always_hide_dock = False
             self.always_hide_dock_action.setChecked(False)
             self.write_always_hide_dock_setting(False)
             self.show_dock()
         else:
-            if self.isVisible():
-                self.hide_dock()
+            # off: as the system has it (before 2026-12-08 the open launcher hid the Dock here)
+            self._give_back_own_dock()
+        self._recheck_dock()
 
     def read_show_dock_setting(self):
         try:
@@ -8932,6 +9388,13 @@ def raspberry_notification_clicked(info=None):
 
 RASPBERRY_UPDATE_LATEST_API = 'https://api.github.com/repos/Ryan-the-hito/Raspberry/releases/latest'
 RASPBERRY_UPDATE_RELEASES_URL = 'https://github.com/Ryan-the-hito/Raspberry/releases'
+# When the API does not answer (it allows 60 questions an hour per network address) the same facts come from
+# ordinary pages, outside that allowance (Broccoli's way, 2026-12-07; style book 5.7.17):
+RASPBERRY_UPDATE_REPO_PATH = '/Ryan-the-hito/Raspberry'
+RASPBERRY_UPDATE_LATEST_PAGE = RASPBERRY_UPDATE_RELEASES_URL + '/latest'            # redirects to …/tag/<tag>
+RASPBERRY_UPDATE_FEED_URL = RASPBERRY_UPDATE_RELEASES_URL + '.atom'                 # the last ten releases' notes
+RASPBERRY_UPDATE_ASSETS_URL = RASPBERRY_UPDATE_RELEASES_URL + '/expanded_assets/{tag}'   # its files + sha256
+RASPBERRY_UPDATE_SKIP_FILE = setting_path('update_skipped_version')   # Skip This Version
 RASPBERRY_UPDATE_BUNDLE_ID = BUNDLE_ID
 RASPBERRY_UPDATE_TEAM_ID = '49C7YMHM5Q'
 RASPBERRY_UPDATE_CODE_REQUIREMENT = (
@@ -9006,19 +9469,34 @@ def raspberry_update_install_blocker(bundle) -> str:
     return ''
 
 
+def raspberry_release_page_url(tag: str) -> str:
+    return RASPBERRY_UPDATE_RELEASES_URL + '/tag/' + tag if tag else RASPBERRY_UPDATE_RELEASES_URL
+
+
+def _raspberry_release_info(tag: str, notes: str = '', notes_format: str = 'markdown', page_url: str = '') -> dict:
+    """One release as the update window uses it: tag, version, its DMG (dmg_* stay empty when there is none),
+    its release notes ('markdown' from the API, 'html' from the releases feed) and its page."""
+    if not str(page_url or '').startswith('https://github.com' + RASPBERRY_UPDATE_REPO_PATH + '/'):
+        page_url = raspberry_release_page_url(tag)
+    return {'tag': tag, 'version': tag[1:], 'dmg_name': '', 'dmg_url': '', 'dmg_size': 0, 'dmg_sha256': '',
+            'notes': str(notes or ''), 'notes_format': notes_format, 'page_url': page_url}
+
+
 def raspberry_fetch_latest_release():
-    """Latest release from the GitHub API: tag, version and its DMG asset
-    (dmg_* fields stay empty when the release carries no DMG)."""
+    """Latest release from the GitHub API: tag, version, its DMG asset (dmg_* fields stay empty when the release
+    carries no DMG) and its release notes (the same answer carries them)."""
     import requests
     response = requests.get(RASPBERRY_UPDATE_LATEST_API, timeout=(4, 6),
                             headers={'Accept': 'application/vnd.github+json'})
     if not response.ok:
+        logging.info('Update check: the GitHub API answered HTTP %s; using the release pages instead.',
+                     response.status_code)
         return None
     data = response.json() or {}
     tag = str(data.get('tag_name', '') or '').strip()
     if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
         return None
-    info = {'tag': tag, 'version': tag[1:], 'dmg_name': '', 'dmg_url': '', 'dmg_size': 0, 'dmg_sha256': ''}
+    info = _raspberry_release_info(tag, data.get('body'), 'markdown', str(data.get('html_url') or ''))
     dmgs = [asset for asset in (data.get('assets') or []) if isinstance(asset, dict)
             and str(asset.get('name', '')).lower().endswith('.dmg')
             and str(asset.get('state', 'uploaded')) == 'uploaded'
@@ -9032,6 +9510,141 @@ def raspberry_fetch_latest_release():
                     dmg_size=int(asset.get('size') or 0),
                     dmg_sha256=digest[7:].lower() if digest.lower().startswith('sha256:') else '')
     return info
+
+
+def raspberry_latest_tag_from_redirect() -> str:
+    """The latest release's tag without the API: …/releases/latest answers with a redirect to …/releases/tag/<tag>."""
+    import requests
+    response = requests.get(RASPBERRY_UPDATE_LATEST_PAGE, timeout=(4, 6), allow_redirects=False)
+    location = str(response.headers.get('Location') or '')
+    match = re.search(re.escape(RASPBERRY_UPDATE_REPO_PATH) + r'/releases/tag/(v\d+\.\d+\.\d+)/?$', location)
+    return match.group(1) if match else ''
+
+
+def raspberry_release_notes_from_feed(feed_text: str, tag: str) -> str:
+    """The release notes (HTML) of `tag` from the releases feed (releases.atom); '' when it is not in there."""
+    import html
+    for entry in re.findall(r'<entry>(.*?)</entry>', str(feed_text or ''), re.S):
+        links = re.findall(r'<link\b[^>]*\bhref="([^"]+)"', entry)
+        if not any(link.rstrip('/').endswith(RASPBERRY_UPDATE_REPO_PATH + '/releases/tag/' + tag) for link in links):
+            continue
+        content = re.search(r'<content\b[^>]*>(.*?)</content>', entry, re.S)
+        return html.unescape(content.group(1)).strip() if content else ''
+    return ''
+
+
+def raspberry_installer_from_assets_page(page_html: str, tag: str) -> dict:
+    """The DMG of `tag` from the release's file list (…/releases/expanded_assets/<tag>, an ordinary page): its
+    name, download address and sha256 (the same digest the API gives); {} when there is none. The page writes the
+    size only rounded ("154 MB"), so dmg_size stays 0 and the download takes it from the server's answer."""
+    import html
+    from urllib.parse import unquote
+    found = []
+    pattern = re.compile(r'href="(%s/releases/download/%s/([^"/]+\.dmg))"'
+                         % (re.escape(RASPBERRY_UPDATE_REPO_PATH), re.escape(tag)), re.I)
+    for row in re.split(r'<li\b', str(page_html or '')):
+        link = pattern.search(row)
+        if not link:
+            continue
+        digest = re.search(r'sha256:([0-9a-f]{64})', row)
+        found.append({'dmg_name': html.unescape(unquote(link.group(2))),
+                      'dmg_url': 'https://github.com' + html.unescape(link.group(1)),
+                      'dmg_size': 0, 'dmg_sha256': digest.group(1) if digest else ''})
+    found.sort(key=lambda item: not item['dmg_name'].lower().startswith('raspberry'))
+    return found[0] if found else {}
+
+
+def raspberry_fetch_release_from_pages():
+    """The API did not answer: the same facts from ordinary pages — the tag from the "latest" redirect (else the
+    releases page), the notes from the releases feed, the installer and its sha256 from the release's file list.
+    Each part that does not answer just stays empty (no notes / no one-click install)."""
+    import requests
+    tag = ''
+    try:
+        tag = raspberry_latest_tag_from_redirect()
+    except Exception:
+        pass
+    if not tag:
+        tag = WindowUpdate.extract_latest_tag(WindowUpdate.fetch_latest_version_text()) or ''
+    if not re.fullmatch(r'v\d+\.\d+\.\d+', tag):
+        return None
+    info = _raspberry_release_info(tag, '', 'html')
+    try:
+        feed = requests.get(RASPBERRY_UPDATE_FEED_URL, timeout=(4, 8))
+        if feed.ok:
+            info['notes'] = raspberry_release_notes_from_feed(feed.text, tag)
+    except Exception:
+        pass
+    try:
+        page = requests.get(RASPBERRY_UPDATE_ASSETS_URL.format(tag=tag), timeout=(4, 8))
+        if page.ok:
+            info.update(raspberry_installer_from_assets_page(page.text, tag))
+    except Exception:
+        pass
+    return info
+
+
+# Ryan writes each release's notes in three parts, "## 中文", "## 日本語" and "## English".
+RASPBERRY_RELEASE_NOTES_SECTIONS = {
+    'zh': ('中文', '简体中文', '繁體中文', 'Chinese'),
+    'ja': ('日本語', 'Japanese'),
+    'en': ('English',),
+}
+
+
+def raspberry_release_notes_section(notes: str, notes_format: str, language_code: str) -> str:
+    """The part of a release's notes in the interface language: 中文 for Chinese, 日本語 for Japanese, English for
+    every other language (and when the wanted part is missing). Notes without these parts are shown whole. The
+    top "# Raspberry x.y.z" line and the rules between the parts are left out: the window says the version."""
+    import html
+    text = str(notes or '').replace('\r\n', '\n').strip()
+    if not text:
+        return ''
+    code = str(language_code or 'en')
+    group = 'zh' if code.startswith('zh') else ('ja' if code.startswith('ja') else 'en')
+    wanted = RASPBERRY_RELEASE_NOTES_SECTIONS[group] + (RASPBERRY_RELEASE_NOTES_SECTIONS['en'] if group != 'en' else ())
+    if notes_format == 'html':
+        parts = re.split(r'(?is)<h2\b[^>]*>(.*?)</h2>', text)
+
+        def heading(raw):
+            return html.unescape(re.sub(r'<[^>]+>', '', raw)).strip()
+
+        def clean(raw):
+            return re.sub(r'(?is)<h1\b[^>]*>.*?</h1>|<hr\b[^>]*>', '', raw).strip()
+    else:
+        parts = re.split(r'(?m)^##[ \t]+(.+?)[ \t#]*$', text)
+
+        def heading(raw):
+            return raw.strip()
+
+        def clean(raw):
+            return re.sub(r'(?m)^(?:#[ \t].*|[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*)$', '', raw).strip()
+    sections = {}
+    for index in range(1, len(parts) - 1, 2):
+        sections.setdefault(heading(parts[index]).lower(), parts[index + 1])
+    for name in wanted:
+        body = sections.get(name.lower())
+        if body is not None and clean(body):
+            return clean(body)
+    return clean(text)
+
+
+def raspberry_skipped_update_version() -> str:
+    """The release "Skip This Version" was pressed for ('' when none)."""
+    try:
+        with open(RASPBERRY_UPDATE_SKIP_FILE, 'r', encoding='utf-8') as handle:
+            return handle.read().strip()
+    except Exception:
+        return ''
+
+
+def raspberry_skip_update_version(tag: str) -> None:
+    try:
+        os.makedirs(os.path.dirname(RASPBERRY_UPDATE_SKIP_FILE), exist_ok=True)
+        with open(RASPBERRY_UPDATE_SKIP_FILE, 'w', encoding='utf-8') as handle:
+            handle.write(str(tag or '').strip())
+    except Exception:
+        logging.exception('Could not save the skipped update version.')
 
 
 def _raspberry_sha256_file(path: str) -> str:
@@ -9079,23 +9692,29 @@ def raspberry_download_update_dmg(info: dict, progress, cancel_event, status=Non
         import requests
         try:
             with requests.get(url, stream=True, timeout=(10, 60), headers=headers) as response:
-                if have and response.status_code == 206:
+                # size unknown (the installer came from the release's file list page) and the earlier .part is
+                # already whole: the server has nothing past its end (416); the checksum below decides
+                whole_already = bool(have and not size and response.status_code == 416)
+                if whole_already:
+                    mode = ''
+                elif have and response.status_code == 206:
                     mode = 'ab'
                 elif response.status_code == 200:
                     mode, have = 'wb', 0
                 else:
                     raise RaspberryUpdateError(
                         _ut('Download failed (HTTP {code}).').format(code=response.status_code))
-                total = size or (have + int(response.headers.get('Content-Length') or 0))
-                progress(have, total)
-                with open(part_path, mode) as handle:
-                    for chunk in response.iter_content(chunk_size=1 << 20):
-                        if cancel_event.is_set():
-                            raise RaspberryUpdateCanceled(_ut('Download canceled.'))
-                        if chunk:
-                            handle.write(chunk)
-                            have += len(chunk)
-                            progress(have, total)
+                if mode:
+                    total = size or (have + int(response.headers.get('Content-Length') or 0))
+                    progress(have, total)
+                    with open(part_path, mode) as handle:
+                        for chunk in response.iter_content(chunk_size=1 << 20):
+                            if cancel_event.is_set():
+                                raise RaspberryUpdateCanceled(_ut('Download canceled.'))
+                            if chunk:
+                                handle.write(chunk)
+                                have += len(chunk)
+                                progress(have, total)
         except RaspberryUpdateError:
             raise
         except Exception as exc:
@@ -9434,11 +10053,169 @@ class _UpdateStatusLabel(QLabel):
             self.text_changed()
 
 
+# ---- the update window (style book 5.7.17) ---------------------------------------------------------------------
+# Broccoli's update window of 2026-12-07 (Ryan, with a screenshot of a Sparkle update window: "这个 UI 我还是不想要的。
+# 但是……它有这个日志……它的布局也还是非常科学的……图标的位置、更新日志的位置，然后按钮的位置这些东西，都可以学习"), moved over
+# whole on 2026-12-08 (Ryan: "我们在 Brockley 里面已经更新了这个窗口，我希望你根据新的样式书把窗口给更新了"): Sparkle's layout,
+# the release notes in the window, our window glass, traffic lights and glass capsules.
+from PyQt6.QtWidgets import QTextBrowser, QFrame   # region-local
+from PyQt6.QtGui import QTextCursor, QTextCharFormat, QTextBlockFormat   # region-local
+from PyQt6.QtCore import QUrl   # region-local
+
+UPDATE_WINDOW_WIDTH = 520          # narrower than Broccoli's main window (540), the same in every app
+UPDATE_WINDOW_MARGIN = 20
+UPDATE_WINDOW_ICON = 64
+UPDATE_WINDOW_ICON_GAP = 16
+UPDATE_NOTES_HEIGHT = 220
+UPDATE_NOTES_RADIUS = 14           # the big input field's corner (style book 2.1)
+UPDATE_BUTTON_GAP = 8
+UPDATE_BUTTON_MIN_WIDTH = 88
+
+
+class _UpdateNotesBox(QFrame):
+    """The release notes in the update window. They are content, so not glass (style book 1.2): a white box (dark
+    #2D2D2D) with a hairline and the big input field's corner (14). The text scrolls with the system's scroll bar,
+    which stays inside the rounded corners."""
+
+    link_clicked = pyqtSignal(QUrl)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setFixedHeight(UPDATE_NOTES_HEIGHT)
+        self.view = QTextBrowser(self)
+        self.view.setObjectName('updateNotesView')
+        self.view.setFrameShape(QFrame.Shape.NoFrame)
+        self.view.setOpenLinks(False)
+        self.view.setOpenExternalLinks(False)
+        self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.view.viewport().setAutoFillBackground(False)
+        self.view.anchorClicked.connect(self.link_clicked)
+        layout = QVBoxLayout(self)
+        # 10 above and below: there the curve of the corner is less than a point in, so the scroll bar stays in
+        # the box; 1 at the sides for the hairline
+        layout.setContentsMargins(1, 10, 1, 10)
+        layout.setSpacing(0)
+        layout.addWidget(self.view)
+        self._dark = raspberry_ui.ui_palette()['dark']
+        self.apply_theme()
+
+    def apply_theme(self):
+        self._dark = raspberry_ui.ui_palette()['dark']
+        self.view.setStyleSheet(
+            'QTextBrowser#updateNotesView { background: transparent; border: none; border-radius: 0px;'
+            ' margin: 0px; padding: 0px; color: %s; font-size: 13px; }' % ('#F2F2F7' if self._dark else '#20242B'))
+        palette = self.view.palette()
+        palette.setColor(QPalette.ColorRole.Link, self.link_colour())
+        self.view.setPalette(palette)
+        glass_kit.keep_scroll_bar_knob(self.view, self._dark)   # transparent: say what is under it (style book 5.9)
+        self._recolour_links()
+        self.update()
+
+    def _recolour_links(self):
+        """Links keep the colour they were drawn with: after a light/dark switch they get the new one (the text
+        itself follows the style sheet; where the reader scrolled to stays)."""
+        colour = self.link_colour()
+        document = self.view.document()
+        spans = []
+        block = document.begin()
+        while block.isValid():
+            fragments = block.begin()
+            while not fragments.atEnd():
+                fragment = fragments.fragment()
+                if fragment.isValid() and fragment.charFormat().isAnchor() \
+                        and fragment.charFormat().foreground().color() != colour:
+                    spans.append((fragment.position(), fragment.length()))
+                fragments += 1
+            block = block.next()
+        for position, length in spans:
+            cursor = QTextCursor(document)
+            cursor.setPosition(position)
+            cursor.setPosition(position + length, QTextCursor.MoveMode.KeepAnchor)
+            char = QTextCharFormat()
+            char.setForeground(colour)
+            cursor.mergeCharFormat(char)
+
+    def link_colour(self) -> QColor:
+        colour = raspberry_ui.accent_color()
+        return colour.lighter(140) if self._dark else colour
+
+    def text(self) -> str:
+        return self.view.toPlainText()
+
+    def show_notes(self, text: str, notes_format: str, link_text: str = '', link_url: str = ''):
+        if notes_format == 'html':
+            self.view.setHtml(str(text or ''))
+        else:
+            self.view.setMarkdown(str(text or ''))
+        self._tidy()
+        self._add_link(link_text, link_url)
+        self.view.verticalScrollBar().setValue(0)
+
+    def show_line(self, text: str, link_text: str = '', link_url: str = ''):
+        """One grey line instead of notes (checking, no answer, a release without notes)."""
+        import html
+        self.view.setHtml('<p style="color:#8E8E93">%s</p>' % html.escape(str(text or '')))
+        self._tidy()
+        self._add_link(link_text, link_url)
+        self.view.verticalScrollBar().setValue(0)
+
+    def _add_link(self, text: str, url: str):
+        """"View this release on GitHub" under the notes (it replaces the old window's Github button)."""
+        import html
+        if not (text and str(url or '').startswith('https://')):
+            return
+        cursor = QTextCursor(self.view.document())
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        block = QTextBlockFormat()   # a fresh paragraph: not part of the list the notes may end with
+        block.setTopMargin(10)
+        cursor.insertBlock(block, QTextCharFormat())
+        cursor.insertHtml('<a href="%s" style="color:%s; text-decoration:none">%s</a>' % (
+            html.escape(str(url), quote=True), self.link_colour().name(), html.escape(str(text))))
+
+    def _tidy(self):
+        """Headings one step above the text (not Qt's large defaults), lists indented like a system text view, and
+        room at the sides of the box."""
+        document = self.view.document()
+        document.setDocumentMargin(0)
+        document.setIndentWidth(16)
+        frame = document.rootFrame()
+        fmt = frame.frameFormat()
+        fmt.setLeftMargin(11)
+        fmt.setRightMargin(14)
+        fmt.setTopMargin(2)
+        fmt.setBottomMargin(2)
+        frame.setFrameFormat(fmt)
+        block = document.begin()
+        while block.isValid():
+            level = block.blockFormat().headingLevel()
+            if level:
+                cursor = QTextCursor(block)
+                cursor.movePosition(QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor)
+                char = QTextCharFormat()
+                char.setFontPointSize(15 if level <= 2 else 14)
+                char.setFontWeight(QFont.Weight.Bold)
+                cursor.mergeCharFormat(char)
+            block = block.next()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, UPDATE_NOTES_RADIUS, UPDATE_NOTES_RADIUS)
+        painter.fillPath(path, QColor('#2D2D2D') if self._dark else QColor('#FFFFFF'))
+        painter.setPen(QPen(QColor('#4A4B4F') if self._dark else QColor('#ECECEC'), 1))
+        painter.drawPath(path)
+
+
 class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
-    """Broccoli's update window (2026-11-09, same layout and size: 320 wide, as tall as its content): the
-    release check runs in a background thread, and
-    "Update Now" downloads, verifies and installs the new version, then relaunches Raspberry."""
-    # (result_text, update_ready, popup_when_ready, release_info) from the fetch thread.
+    """Check for Updates, laid out like Sparkle's update window (style book 5.7.17, Broccoli's of 2026-12-07): the
+    app icon top left; to its right the title, one sentence, "Release Notes:", the notes and one row of buttons —
+    Skip This Version on the left, Later and the blue main button on the right. Window glass, the system's traffic
+    lights and glass capsules as before. What it says and offers follows one state (_show_state): checking, ready,
+    downloading, installing, latest, updated, failed."""
+    # (why the check failed or '', update_ready, popup_when_ready, release_info) from the fetch thread.
     update_check_finished = pyqtSignal(str, bool, bool, object)
     # one-click install worker → GUI thread
     install_progress = pyqtSignal(object, object)   # (done_bytes, total_bytes)
@@ -9446,11 +10223,19 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
     install_failed = pyqtSignal(str)
     install_ready = pyqtSignal(object)              # pending-install record
 
+    STATES = ('checking', 'ready', 'downloading', 'installing', 'latest', 'updated', 'failed')
+
     def __init__(self):
         super().__init__()
         self._check_inflight = False
-        self._release_info = None
+        self._release_info = None       # the newer release on offer (None when there is none)
+        self._shown_release = None      # the release whose notes are shown (also when up to date)
         self._update_available = False
+        self._state = ''
+        self._state_reason = ''         # why the last check found nothing
+        self._notes_key = None
+        self._main_accent = None
+        self._theming = False
         self._install_busy = False
         self._install_can_cancel = False
         self._install_cancel = None
@@ -9463,108 +10248,309 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
         self.install_failed.connect(self._on_install_failed)
         self.install_ready.connect(self._on_install_ready)
         self.initUI()
+        # light / dark: the blue main button and the notes box follow (the theme resets every glass capsule)
+        own = weakref.ref(self)
+
+        def follow_theme(_dark, own=own):
+            window = own()
+            if window is not None and not sip.isdeleted(window):
+                window._apply_theme()
+        raspberry_ui.on_theme(follow_theme)
 
     def initUI(self):  # 说明页面内信息
         self.setUpMainWindow()
         make_native_glass_window(self)   # system traffic lights + window glass (style book 5.7.2)
-        QWidget.layout(self).setContentsMargins(20, glass_kit.NATIVE_TITLEBAR_HEIGHT, 20, 20)
-        self.setFixedWidth(320)   # Broccoli's update window
-        self._fit_height()
+        QWidget.layout(self).setContentsMargins(UPDATE_WINDOW_MARGIN, glass_kit.NATIVE_TITLEBAR_HEIGHT + 4,
+                                                UPDATE_WINDOW_MARGIN, UPDATE_WINDOW_MARGIN)
+        self.setFixedWidth(UPDATE_WINDOW_WIDTH)
+        self._show_state('checking')
         self.center()
+        self.setWindowTitle(_ut('Raspberry Updates'))
         self.setFocus()
 
     def _fit_height(self):
-        """As tall as the content: no empty band at the bottom. While a download runs the progress bar
-        and the status line appear under the buttons and the window grows by that much."""
+        """As tall as the content. While a download runs the progress bar and the status line appear under the
+        buttons and the window grows by that much (its top edge and everything above stay where they are)."""
         layout = QWidget.layout(self)
         if layout is None:
             return
         busy = not self.install_progress_bar.isHidden() or bool(self.install_status_lbl.text().strip())
         self._progress_block.setVisible(busy)
         layout.activate()
-        width = self.width() or 320
+        width = self.width() or UPDATE_WINDOW_WIDTH
         height = layout.totalHeightForWidth(width) if layout.hasHeightForWidth() else layout.totalSizeHint().height()
         self.setFixedHeight(max(1, int(height)))
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.PaletteChange, QEvent.Type.ApplicationPaletteChange) and not self._theming:
+            QTimer.singleShot(0, self._apply_theme)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._set_icon()       # the Dock icon may have been switched (Classic / Glass) since
+
     def setUpMainWindow(self):
-        # Broccoli's update window: centred lines, then one row per action sharing a label column
-        title = QLabel(_ut("<h2>Raspberry Update</h2>"), self)
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.icon_lbl = QLabel(self)
+        self.icon_lbl.setFixedSize(UPDATE_WINDOW_ICON, UPDATE_WINDOW_ICON)
+        self._icon_key = None
+        self._set_icon()
 
-        self.lbl = QLabel(_ut('Current version: v{v}').format(v=VERSION), self)
-        self.lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.title_lbl = QLabel(self)
+        self.message_lbl = QLabel(self)
+        self.notes_caption = QLabel(self)
+        for label in (self.title_lbl, self.message_lbl, self.notes_caption):
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+        self.notes_box = _UpdateNotesBox(self)
+        self.notes_box.link_clicked.connect(self._open_link)
 
-        widg5 = QWidget()
-        lbl1 = QLabel(_ut('Latest version:'), self)
-        self.lbl2 = QLabel('', self)
-        blay5 = QHBoxLayout()
-        blay5.setContentsMargins(0, 0, 0, 0)
-        blay5.setSpacing(4)
-        blay5.addStretch(1)
-        blay5.addWidget(lbl1)
-        blay5.addWidget(self.lbl2)
-        blay5.addStretch(1)
-        widg5.setLayout(blay5)
-
-        lbl0 = QLabel(_ut('Check release:'), self)
-        bt1 = WhiteButton(_ut('Github'))
-        bt1.setFixedWidth(120)
-        bt1.clicked.connect(self.upd)
-        # one-click update: download with progress → verify → install → relaunch
-        lbl_install = QLabel(_ut('Install update:'), self)
-        self.install_btn = WhiteButton(_ut('Update Now'))
-        self.install_btn.setFixedWidth(120)
-        self.install_btn.setEnabled(False)
-        self.install_btn.clicked.connect(self.start_install)
-        label_width = max(lbl0.sizeHint().width(), lbl_install.sizeHint().width())
-        action_rows = []
-        for label, button in ((lbl0, bt1), (lbl_install, self.install_btn)):
-            label.setFixedWidth(label_width)
-            label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            row = QWidget()
-            row.setFixedHeight(50)   # About's button rows
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 0, 0, 0)
-            row_layout.setSpacing(12)
-            row_layout.addStretch(1)
-            row_layout.addWidget(label)
-            row_layout.addWidget(button)
-            row_layout.addStretch(1)
-            action_rows.append(row)
+        # Skip This Version on the left; Later and the blue main button on the right (the main button's job
+        # follows the state: Install Update / Cancel / Installing… / OK / Try Again / Download Page)
+        self.skip_btn = WhiteButton(_ut('Skip This Version'))
+        self.later_btn = WhiteButton(_ut('Later'))
+        self.install_btn = WhiteButton(_ut('Install Update'))
+        self.later_btn.setMinimumWidth(UPDATE_BUTTON_MIN_WIDTH)
+        self.install_btn.setMinimumWidth(UPDATE_BUTTON_MIN_WIDTH)
+        self.skip_btn.clicked.connect(lambda _checked=False: self.skip_version())
+        self.later_btn.clicked.connect(lambda _checked=False: self.close())
+        self.install_btn.clicked.connect(lambda _checked=False: self._on_main_button())
+        self._button_row = QWidget(self)
+        self._button_row.setFixedHeight(30)   # the same height with or without buttons: nothing jumps
+        row = QHBoxLayout(self._button_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(UPDATE_BUTTON_GAP)
+        row.addWidget(self.skip_btn)
+        row.addStretch(1)
+        row.addWidget(self.later_btn)
+        row.addWidget(self.install_btn)
 
         # progress bar + status line: only while there is something to show
-        self._progress_block = QWidget()
+        self._progress_block = QWidget(self)
         progress_layout = QVBoxLayout(self._progress_block)
-        progress_layout.setContentsMargins(0, 6, 0, 0)
+        progress_layout.setContentsMargins(0, 14, 0, 0)
         progress_layout.setSpacing(10)
         self.install_progress_bar = _UpdateProgressBar(self._progress_block)
         self.install_progress_bar.hide()
         self.install_status_lbl = _UpdateStatusLabel(self._progress_block)
+        self.install_status_lbl.setTextFormat(Qt.TextFormat.PlainText)
         self.install_status_lbl.setWordWrap(True)
-        self.install_status_lbl.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.install_status_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         self.install_status_lbl.text_changed = lambda: QTimer.singleShot(0, self._fit_height)
         progress_layout.addWidget(self.install_progress_bar)
         progress_layout.addWidget(self.install_status_lbl)
         self.install_progress_bar.installEventFilter(self)
         self._progress_block.hide()
 
-        main_h_box = QVBoxLayout()
-        main_h_box.setContentsMargins(20, glass_kit.NATIVE_TITLEBAR_HEIGHT, 20, 20)
-        main_h_box.addSpacing(10)
-        main_h_box.addWidget(title)
-        main_h_box.addSpacing(5)
-        main_h_box.addWidget(self.lbl)
-        main_h_box.addSpacing(5)
-        main_h_box.addWidget(widg5)
-        main_h_box.addSpacing(16)
-        for row in action_rows:
-            main_h_box.addWidget(row)
-        main_h_box.addWidget(self._progress_block)
-        main_h_box.addSpacing(10)
-        self.setLayout(main_h_box)
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.title_lbl)
+        column.addSpacing(6)
+        column.addWidget(self.message_lbl)
+        column.addSpacing(14)
+        column.addWidget(self.notes_caption)
+        column.addSpacing(6)
+        column.addWidget(self.notes_box)
+        column.addSpacing(16)
+        column.addWidget(self._button_row)
+        column.addWidget(self._progress_block)
+        icon_column = QVBoxLayout()
+        icon_column.setContentsMargins(0, 0, 0, 0)
+        icon_column.addWidget(self.icon_lbl)
+        icon_column.addStretch(1)
+        root = QHBoxLayout()
+        root.setContentsMargins(UPDATE_WINDOW_MARGIN, glass_kit.NATIVE_TITLEBAR_HEIGHT + 4, UPDATE_WINDOW_MARGIN,
+                                UPDATE_WINDOW_MARGIN)
+        root.setSpacing(UPDATE_WINDOW_ICON_GAP)
+        root.addLayout(icon_column)
+        root.addLayout(column, 1)
+        self.setLayout(root)
+        self._apply_theme()
 
-    def upd(self):
-        webbrowser.open(RASPBERRY_UPDATE_RELEASES_URL)
+    def _set_icon(self):
+        """Raspberry's icon as the Dock shows it (Actions › Dock icon: Classic or Glass)."""
+        name = DOCK_ICON_FILES.get(read_dock_icon_style(), DOCK_ICON_FILES['classic'])
+        ratio = max(2.0, float(self.devicePixelRatioF() or 1.0))
+        key = (name, ratio)
+        if key == self._icon_key:
+            return
+        path = BasePath + name
+        if not os.path.exists(path):
+            return
+        side = int(round(UPDATE_WINDOW_ICON * ratio))
+        pixmap = QIcon(path).pixmap(side, side)
+        if pixmap.isNull():
+            return
+        pixmap = pixmap.scaled(side, side, Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+        pixmap.setDevicePixelRatio(ratio)
+        self.icon_lbl.setPixmap(pixmap)
+        self._icon_key = key
+
+    def _apply_theme(self):
+        if self._theming:
+            return
+        self._theming = True
+        try:
+            dark = raspberry_ui.ui_palette()['dark']
+            base = ('background: transparent; border: none; padding: 0px; margin: 0px; color: %s;'
+                    % ('#F2F2F7' if dark else '#20242B'))
+            self.title_lbl.setStyleSheet('QLabel { %s font-size: 15px; font-weight: 700; }' % base)
+            self.message_lbl.setStyleSheet('QLabel { %s font-size: 13px; }' % base)
+            self.notes_caption.setStyleSheet('QLabel { %s font-size: 13px; font-weight: 700; }' % base)
+            self.install_status_lbl.setStyleSheet('QLabel { %s font-size: 13px; }' % base)
+            self.notes_box.apply_theme()
+            if self._main_accent is not None:
+                self._paint_main_button(self._main_accent, force=True)
+        finally:
+            self._theming = False
+
+    def _paint_main_button(self, accent: bool, force: bool = False):
+        """The main button is blue (glass tinted with the system accent colour, style book 4.1) while it offers
+        the next step; Cancel and Installing… are plain capsules. A grey accent (Graphite) gives the glass no
+        tint, so the button then stays a plain capsule (white text on plain glass would be unreadable)."""
+        accent = bool(accent)
+        if accent == self._main_accent and not force:
+            return
+        self._main_accent = accent
+        button = self.install_btn
+        qss = ''
+        if accent:
+            colour = raspberry_ui.accent_color()
+            qss = ('QPushButton { background-color: %s; color: #FFFFFF; border: none; border-radius: 15px;'
+                   ' font-size: 13px; padding: 5px 20px; }'
+                   ' QPushButton:hover { background-color: %s; }'
+                   ' QPushButton:pressed { background-color: %s; }'
+                   % (colour.name(), colour.lighter(108).name(), colour.darker(112).name()))
+            if glass_kit.glass_button_role_tint(qss) is None:
+                qss = ''
+        if qss:
+            button._pinned_stylesheet = True
+            button.setStyleSheet(qss)
+        else:
+            button._pinned_stylesheet = False
+            button.apply_default_style()
+
+    def _show_state(self, state: str):
+        """What the window says and which buttons it offers (style book 5.7.17's table)."""
+        self._state = state
+        info = self._shown_release or {}
+        tag = str(info.get('tag') or '')
+        version = tag[1:] if tag[:1] == 'v' else tag
+        caption = _ut('Release Notes:')
+        skip = later = main = False
+        main_text, main_on, accent = '', True, True
+        if state in ('ready', 'downloading', 'installing'):
+            title = _ut('A new version of Raspberry is available!')
+            message = _ut('Raspberry {new} is now available—you have {current}. Would you like to install it now?').format(
+                new=version, current=VERSION)
+            skip = later = main = True
+            if state == 'ready':
+                main_text = _ut('Install Update') if info.get('dmg_url') else _ut('Download Page')
+            elif state == 'downloading':
+                main_text, accent = _ut('Cancel'), False
+            else:
+                main_text, main_on, accent = _ut('Installing…'), False, False
+        elif state in ('latest', 'updated'):
+            if state == 'updated':
+                title, message = _ut('Raspberry has been updated!'), _ut('You now have Raspberry {v}.').format(v=VERSION)
+            else:
+                title, message = _ut('Raspberry is up to date'), _ut('Raspberry {v} is the newest version.').format(v=VERSION)
+            if version:
+                caption = _ut('What’s new in {v}:').format(v=version)
+            main, main_text = True, _ut('OK')
+        elif state == 'failed':
+            title, message = _ut('Can’t check for updates right now'), _ut('You have Raspberry {v}.').format(v=VERSION)
+            main, main_text = True, _ut('Try Again')
+        else:   # checking
+            title, message = _ut('Checking for updates…'), _ut('You have Raspberry {v}.').format(v=VERSION)
+        busy = state in ('downloading', 'installing')
+        if state in ('ready', 'downloading', 'installing') and info.get('dmg_url'):
+            # one width for Install Update → Cancel → Installing…: nothing moves under the mouse
+            self.install_btn.setMinimumWidth(self._main_button_width(
+                (_ut('Install Update'), _ut('Cancel'), _ut('Installing…'))))
+        else:
+            self.install_btn.setMinimumWidth(UPDATE_BUTTON_MIN_WIDTH)
+        self.title_lbl.setText(title)
+        self.message_lbl.setText(message)
+        self.notes_caption.setText(caption)
+        self.skip_btn.setVisible(skip)
+        self.skip_btn.setEnabled(not busy)
+        self.later_btn.setVisible(later)
+        self.later_btn.setEnabled(not busy)
+        if main_text:
+            self.install_btn.setText(main_text)
+        self.install_btn.setVisible(main)
+        self.install_btn.setEnabled(main and main_on)
+        self._paint_main_button(main and main_on and accent)
+        self._show_notes()
+        self._fit_height()
+
+    def _main_button_width(self, texts) -> int:
+        """The width of the main button that fits the widest of these texts (13 px, 20 px padding on each side,
+        plus the dark capsule's 1 px border on each side)."""
+        font = QFont(self.install_btn.font())
+        font.setPixelSize(13)
+        metrics = QFontMetrics(font)
+        return max(UPDATE_BUTTON_MIN_WIDTH, max(metrics.horizontalAdvance(text) for text in texts) + 42)
+
+    def _show_notes(self):
+        """The notes of the release the window is about, in the interface language; a grey line when there are
+        none to show. Only redrawn when they change (a state change keeps where the reader scrolled to)."""
+        state = self._state
+        info = self._shown_release or {}
+        if state == 'checking':
+            key = ('line', 'checking')
+        elif not info.get('tag'):
+            key = ('line', self._state_reason)
+        else:
+            key = ('notes', info.get('tag'), info.get('notes_format'), str(info.get('notes') or ''),
+                   RASPBERRY_UI_LANGUAGE_CODE)
+        if key == self._notes_key:
+            return
+        self._notes_key = key
+        if state == 'checking':
+            self.notes_box.show_line(_ut('Checking…'))
+            return
+        if key[0] == 'line':
+            self.notes_box.show_line(self._state_reason)
+            return
+        link_text, link_url = _ut('View this release on GitHub'), str(info.get('page_url') or '')
+        notes_format = str(info.get('notes_format') or 'markdown')
+        text = raspberry_release_notes_section(info.get('notes'), notes_format, RASPBERRY_UI_LANGUAGE_CODE)
+        if text:
+            self.notes_box.show_notes(text, notes_format, link_text, link_url)
+        else:
+            self.notes_box.show_line(_ut('This release has no release notes.'), link_text, link_url)
+
+    def _open_link(self, url):
+        target = url.toString() if isinstance(url, QUrl) else str(url or '')
+        if target.startswith(('https://', 'http://')):
+            webbrowser.open(target)
+
+    def _on_main_button(self):
+        state = self._state
+        if state == 'ready':
+            info = self._release_info or {}
+            if info.get('dmg_url'):
+                self.start_install()
+            else:
+                self._open_link(str(info.get('page_url') or RASPBERRY_UPDATE_RELEASES_URL))
+        elif state == 'downloading':
+            self.start_install()   # the same button reads Cancel
+        elif state == 'failed':
+            self.checkupdate()
+        else:
+            self.close()
+
+    def skip_version(self):
+        """Skip This Version: the start-up check no longer brings this release up (no window, no notification);
+        Check for Updates still shows it, and a newer release is offered again."""
+        tag = str((self._release_info or {}).get('tag') or '')
+        if tag and not self._install_busy:
+            raspberry_skip_update_version(tag)
+        self.close()
 
     def eventFilter(self, obj, event):
         if obj is getattr(self, 'install_progress_bar', None) and event.type() in (QEvent.Type.Show, QEvent.Type.Hide):
@@ -9578,19 +10564,24 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
         self.move(qr.topLeft())
 
     def activate(self):  # 设置窗口显示
+        self.checkupdate()   # first, so the window does not show the last answer for a moment
         self.show()
-        self.checkupdate()
+
+    def startup_note_pending(self) -> bool:
+        """The note of the last install attempt (updated / failed) is still to be shown by the start-up check."""
+        return bool((self._startup_note or ('', ''))[0])
 
     @staticmethod
-    def _read_startup_note() -> str:
-        """What the previous run's install attempt left behind, shown once with the startup check."""
+    def _read_startup_note() -> tuple:
+        """What the previous run's install attempt left behind, shown once with the start-up check:
+        ('updated', '') / ('failed', why) / ('', '')."""
         record = raspberry_take_last_update_result()
         if record.get('status') == 'installed' and not raspberry_is_newer_version(record.get('version'), VERSION):
-            return _ut('Raspberry was updated to v{v}.').format(v=VERSION)
+            return 'updated', ''
         if record.get('status') == 'failed':
-            return _ut('The last update could not be installed ({reason}). Click Update Now to try again.').format(
+            return 'failed', _ut('The last update could not be installed ({reason}). Click Install Update to try again.').format(
                 reason=str(record.get('reason') or '?'))
-        return ''
+        return '', ''
 
     def checkupdate(self, *, popup_when_ready: bool = False):
         """Start the release check WITHOUT touching the network on the GUI thread (the old check
@@ -9598,56 +10589,67 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
         if self._check_inflight:
             return
         self._check_inflight = True
-        self.lbl2.setText(_ut('Checking…'))
-        self.lbl2.adjustSize()
+        if not self._install_busy:
+            self._show_state('checking')
 
         def worker():
-            alertupdate = _ut('No Internet')
+            reason = _ut('Raspberry could not reach GitHub. Check the internet connection and try again.')
             ready = False
             info = None
             try:
                 info = self.fetch_latest_release_info()
-                result = (info or {}).get('tag')
-                if result:
-                    # only a strictly NEWER release is an update (the old check offered any release
-                    # that differed — a newer build was offered a "downgrade")
-                    if raspberry_is_newer_version(result, VERSION):
-                        alertupdate = _ut('{tag} is ready!').format(tag=result)
-                        ready = True
-                    else:
-                        alertupdate = _ut('{tag} (up-to-date)').format(tag=result)
+                tag = (info or {}).get('tag')
+                if tag:
+                    # only a strictly NEWER release is an update (a newer build is never offered a downgrade)
+                    ready = raspberry_is_newer_version(tag, VERSION)
+                    reason = ''
+                else:
+                    info = None
             except Exception:
-                pass
+                info = None
             try:
-                self.update_check_finished.emit(alertupdate, ready, popup_when_ready, info)
+                self.update_check_finished.emit(reason, ready, popup_when_ready, info)
             except RuntimeError:
                 pass   # window destroyed during shutdown
 
         threading.Thread(target=worker, daemon=True, name='raspberry-update-check').start()
 
-    def _on_update_check_finished(self, alertupdate: str, ready: bool, popup_when_ready: bool, info):
+    def _on_update_check_finished(self, reason: str, ready: bool, popup_when_ready: bool, info):
         self._check_inflight = False
-        self.lbl2.setText(str(alertupdate or ''))
-        self.lbl2.adjustSize()
+        info = dict(info) if isinstance(info, dict) and info.get('tag') else None
+        ready = bool(ready and info)
+        tag = str((info or {}).get('tag') or '')
+        kind, note = self._startup_note if popup_when_ready else ('', '')
+        if kind:
+            self._startup_note = ('', '')
         if not self._install_busy:
-            self._update_available = bool(ready)
-            self._release_info = dict(info) if (ready and isinstance(info, dict)) else None
-            has_package = bool((self._release_info or {}).get('dmg_url'))
-            self.install_btn.setEnabled(has_package)
-            if ready and not has_package:
-                self.install_status_lbl.setText(_ut('This release has no installer package; use the Github button.'))
-        note = self._startup_note if popup_when_ready else ''
-        if note and not self._install_busy:
-            self._startup_note = ''
-            self.install_status_lbl.setText(note)
-        if popup_when_ready and ready:
-            # the check after the start found a newer version: a system notification (a click opens this window)
-            tag = str((info or {}).get('tag') or '') if isinstance(info, dict) else ''
+            self._update_available = ready
+            self._release_info = info if ready else None
+            self._shown_release = info
+            self._state_reason = '' if info else str(reason or '')
+            if ready:
+                state = 'ready'
+            elif kind == 'updated':
+                state = 'updated'
+            else:
+                state = 'latest' if info else 'failed'
+            self.install_status_lbl.setText('')
+            self._show_state(state)
+            if ready and not info.get('dmg_url'):
+                self.install_status_lbl.setText(
+                    _ut('Raspberry can’t install this release by itself. Download it from the release page.'))
+            if kind == 'failed':
+                self.install_status_lbl.setText(note)
+            elif kind == 'updated' and ready:
+                self.install_status_lbl.setText(_ut('Raspberry was updated to v{v}.').format(v=VERSION))
+        skipped = ready and tag == raspberry_skipped_update_version()
+        if popup_when_ready and ready and not skipped and not kind and app_desktop.started_at_login():
+            # started at login: no window comes up by itself — a system notification says it (a click opens
+            # this window; every app, 2026-11-28)
             raspberry_notify(_ut('A new version of Raspberry is out'), _ut('{tag} is ready!').format(tag=tag),
                              {'kind': 'update', 'tag': tag})
-        # started at login: no window of its own — the notification says it
-        if (popup_when_ready and (ready or note) and not self.isVisible()
-                and (note or not app_desktop.started_at_login())):
+            return
+        if popup_when_ready and ((ready and not skipped) or kind) and not self.isVisible():
             self.show()
 
     # ---- one-click install ----------------------------------------------------
@@ -9667,7 +10669,7 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
         self._install_cancel = threading.Event()
         self._download_started_at = 0.0
         self._download_started_bytes = 0
-        self.install_btn.setText(_ut('Cancel'))
+        self._show_state('downloading')
         self.install_progress_bar.set_fraction(0.0)
         self.install_progress_bar.show()
         self.install_status_lbl.setText(_ut('Connecting…'))
@@ -9719,8 +10721,8 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
     def _on_install_status(self, text: str):
         # verify / mount / copy / signature: no percentage and no way back
         self._install_can_cancel = False
-        self.install_btn.setEnabled(False)
-        self.install_btn.setText(_ut('Installing…'))
+        if self._state != 'installing':
+            self._show_state('installing')
         self.install_progress_bar.set_busy(True)
         self.install_status_lbl.setText(str(text or ''))
 
@@ -9730,8 +10732,7 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
         self._install_cancel = None
         self.install_progress_bar.set_busy(False)
         self.install_progress_bar.hide()
-        self.install_btn.setText(_ut('Update Now'))
-        self.install_btn.setEnabled(self._update_available and bool((self._release_info or {}).get('dmg_url')))
+        self._show_state('ready' if self._release_info else ('latest' if self._shown_release else 'failed'))
 
     def _on_install_failed(self, message: str):
         self._reset_install_controls()
@@ -9749,6 +10750,8 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
             return
         global _RASPBERRY_PENDING_UPDATE_INSTALL
         _RASPBERRY_PENDING_UPDATE_INSTALL = pending
+        if self._state != 'installing':
+            self._show_state('installing')
         self.install_progress_bar.set_fraction(1.0)
         self.install_status_lbl.setText(_ut('Restarting Raspberry to finish the update…'))
         if not self.isVisible():
@@ -9761,16 +10764,15 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
 
     @classmethod
     def fetch_latest_release_info(cls):
-        """Release info (tag + DMG asset) from the API; when the API is unavailable, the tag alone from
-        the releases page (no one-click install then — the Github button still works)."""
+        """Release info (tag, DMG asset, release notes) from the API; when the API does not answer, the same from
+        ordinary pages (raspberry_fetch_release_from_pages)."""
         try:
             info = raspberry_fetch_latest_release()
             if info:
                 return info
         except Exception:
             pass
-        tag = cls.extract_latest_tag(cls.fetch_latest_version_text())
-        return {'tag': tag} if tag else None
+        return raspberry_fetch_release_from_pages()
 
     @staticmethod
     def fetch_latest_version_text():
@@ -9947,13 +10949,15 @@ if __name__ == "__main__":
     # asking this one to open the launcher (listened for below)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+    # the automatic backup: the first look now (in its own thread), before the apps are indexed or anything of
+    # this start is written; then one look an hour (a new day began, something changed → one more backup)
+    AUTO_BACKUP.check()
+    auto_backup_timer = QTimer()
+    auto_backup_timer.setInterval(60 * 60 * 1000)
+    auto_backup_timer.timeout.connect(AUTO_BACKUP.check)
+    auto_backup_timer.start()
 
-    lang_file = Path(LANG_FILE)
-    if lang_file.exists():
-        lang = lang_file.read_text(encoding="utf-8").strip()
-    else:
-        lang = "system"  # 默认：跟随系统
-    load_translation(app, lang)
+    load_translation(app, read_ui_language_setting())     # (nothing chosen yet: the Mac's language)
 
     # Start on login: an older version wrote a fixed /Applications path; it now opens the app where it is
     LOGIN_ITEM.refresh()
@@ -10060,7 +11064,7 @@ if __name__ == "__main__":
         # (the restart after an update is an ordinary start too) (Ryan 2026-11-22)
         if ((launch['by_user'] or launch.get('open_when_ready') or '--open' in sys.argv)
                 and not permission.isVisible() and not os.path.exists(MOVE_NOTICE_FILE)
-                and not getattr(win.win_update, '_startup_note', '')):
+                and not win.win_update.startup_note_pending()):
             QTimer.singleShot(0, win.show_main_window)
 
     index_worker = AppIndexWorker()

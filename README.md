@@ -12,7 +12,7 @@
 
 **Raspberry is a full-screen app launcher for the Mac: the Launchpad you knew, with your own groups, rebuilt in Liquid Glass.** Click its Dock icon and every app on your Mac is there on the blurred wallpaper; click a group and it opens as a pane of glass. You sort things by right-click, by dragging or from the keyboard, and Raspberry keeps your groups, their order and your pages in plain files on your own Mac.
 
-Latest version: **v1.0.0** · Interface languages: English / 简体中文 / 日本語
+Latest version: **v1.0.1** · Interface languages: 13 (Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文), following the system by default
 
 From v0.0.17 on there is **one Raspberry**. The Free and Pro editions have been merged: everything the Pro edition had (importing your Launchpad groups, backups, languages, aliases, drag sorting) is in the one download.
 
@@ -71,6 +71,7 @@ Right-click a group: **Rename** or **Dissolve this group** (its apps go back to 
 - Drag an app or a group on the main interface to put it somewhere else. Inside an open group, drag to sort its apps.
 - While you drag an app, **a glass list appears at each side of the screen**: your groups, and "New group" at the end. Drop the app on a name and it goes into that group.
 - With *📄 Keep every page on its own* switched on, the list on the right shows your pages instead, so an app or a group can be dropped straight onto another page.
+- **Drag an app out of an open group**: drag it out of the panel and the same lists appear (without the group it comes from); drop it where it should go. A glass band above and below the panel says *Let go to put it back on the main screen*: let go there and the app goes back to the page on screen.
 
 ### Pages
 
@@ -109,6 +110,7 @@ The focused icon has a ring in the system's accent colour.
 - **▶️ Back up Launchpad groups to Raspberry**: on macOS 15, reads the groups you have in Launchpad and builds the same groups in Raspberry.
 - **🗂️ Backup current groups**: saves the arrangement as it is now.
 - **🔄 Restore backups**: goes back to any saved arrangement.
+- **Automatic backups**: the groups and the order are backed up by themselves at most once a day, not when nothing changed, the newest 20 kept, in the data folder under `Backups/Automatic`; to restore one, open the Automatic folder in *🔄 Restore backups*. Backups also keep the page each icon is on.
 
 ### Every app, found by itself
 
@@ -121,7 +123,7 @@ The focused icon has a ring in the system's accent colour.
 
 ### Where it shows
 
-- **The Dock.** By default Raspberry hides the Dock while it is open and brings it back when it closes. *🪟 Always show Dock* keeps the Dock visible (Raspberry leaves room for it); *🌀 Always hide Dock* keeps it hidden.
+- **The Dock.** By default it stays as you set it: if your Dock always shows, it shows while Raspberry is open too (Raspberry leaves room for it); if it hides automatically, it keeps doing so. *🪟 Always show Dock* keeps it visible; *🌀 Always hide Dock* keeps it hidden; with both off the Dock goes back to how you had it. With the Dock on the left or the right, everything sits in the middle of the space left free and the lists shown while dragging stand beside the Dock; when the Dock grows or shrinks, Raspberry follows.
 - **🖥 Show on all Spaces** (off by default). On: Raspberry follows you from desktop to desktop, and a click on its Dock icon opens it right where you are — over another app's full-screen window too, without taking you back to the ordinary desktop. Raspberry restarts once when you switch this on. With it on, the Raspberry in the Dock is a small app that only wakes Raspberry (no "running" dot, no *Quit* in its menu), and Raspberry's menus are in **its icon on the right of the menu bar**, with *Quit Raspberry* at the bottom.
 - **🎨 Menu-bar icon**: *Colourful* (nine raspberries, the default) or *Black and white* (white or black with the menu bar).
 - **🖼 Dock icon**: *Classic* (the default) or *Glass* (a raspberry in glass cubes). If Raspberry is already in your Dock, the first switch needs one step — drag Raspberry out of the Dock until "Remove" appears and back in from Applications, or log out and in; Raspberry tells you when. After that every switch shows at once.
@@ -138,12 +140,16 @@ Raspberry offers its functions as a set of 29 tools (MCP), so an AI can manage y
 - **Tools.** See the app list and the layout of each page, open an app, create / rename / dissolve groups, add apps to a group and take them out, sort inside a group, sort the launcher and move items between pages, hide and restore apps, give an app another name, the switches in the menu (the menu-bar and Dock icons too), the paging speed, the number of rows and columns, Start on login, update one icon, back up, rescan apps, move an app to the Trash, open and close the launcher, search, turn pages.
 - **With [Broccoli](https://github.com/Ryan-the-hito/Broccoli) on the same Mac**, the tools attach to Broccoli by themselves; nothing to set up. When Raspberry is not running, it is opened in the background when needed, without showing the launcher.
 - **Other AI apps** (Claude Desktop, Claude Code, Cursor, Codex and so on): click *Actions › 🔌 Use in other AI apps…*. The setup is copied; paste it into that app's MCP settings. Once is enough: the tools of the author's other apps on this Mac (Tomato, Broccoli, Watermelon, Strawberry) come along.
-- **What AI does not get**: restoring a backup, clearing all groups, importing from Launchpad, clearing the icon cache, *Show on all Spaces* and the language. These stay in the menu. Read-only tools are used directly; for tools that change something, the AI app decides whether to ask you first.
+- **What AI does not get**: restoring a backup, clearing all groups, importing from Launchpad, clearing the icon cache, *Show on all Spaces* and the language (`get_settings` reads which language is in use but cannot change it). These stay in the menu. Read-only tools are used directly; for tools that change something, the AI app decides whether to ask you first.
 - The service runs on this Mac only (127.0.0.1), with a new password at every start.
+
+### Interface languages
+
+The *Language* menu: *System Language* (the default) or one of 13 languages (Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文). The chosen one has a tick and shows once Raspberry is opened again. With *System Language*, a Mac language not in the list shows English.
 
 ### One-click update
 
-*Info › 🆕 Check for Updates*. Raspberry also checks once shortly after it starts; when a new version is out it posts a system notification, and a click on it opens the update window (after a start at login there is only the notification). The update downloads the new version, checks it, replaces Raspberry and opens it again. Your groups and settings stay.
+*Info › 🆕 Check for Updates*. Raspberry also checks once shortly after it starts; when a new version is out it posts a system notification, and a click on it opens the update window (after a start at login there is only the notification). The window shows the release notes of the new version (the Chinese, Japanese or English part, in the interface language); choose *Skip This Version*, *Later* or *Install Update*. The update downloads the new version, checks it, replaces Raspberry and opens it again. Your groups and settings stay. When GitHub's allowance of queries for the hour is used up, Raspberry reads the version and the installer from GitHub's web pages instead.
 
 ### Your data stays on your Mac
 
@@ -247,13 +253,14 @@ https://github.com/user-attachments/assets/e783b225-b88b-4d3e-8642-3202b0f5c1cd
 
 ## Download and install
 
-1. Open the [latest release](https://github.com/Ryan-the-hito/Raspberry/releases/latest) and download the `.dmg` file under *Assets* (for example `Raspberry_v1.0.0.dmg`).
+1. Open the [latest release](https://github.com/Ryan-the-hito/Raspberry/releases/latest) and download the `.dmg` file under *Assets* (for example `Raspberry_v1.0.1.dmg`).
 2. Open the DMG and drag Raspberry into the Applications folder.
 3. Open Raspberry. On the first start it indexes your apps and their icons; this can take up to a few minutes. Please wait and do not quit it. It does not happen again afterwards.
 4. Permissions, in *System Settings › Privacy & Security*:
    - **Automation**: allow it when macOS asks. Raspberry uses it to hide and show the Dock.
    - **Screen Recording** (optional): Raspberry never asks for it. If it already has it, the blurred background is taken from the wallpaper exactly as it is on the screen, moving wallpapers included; without it, Raspberry reads the wallpaper's picture file.
 5. **Later updates**: *Info › 🆕 Check for Updates* does the rest.
+   - **Coming to v1.0.1**: if your Dock was set to hide automatically, earlier versions switched it to always showing whenever the launcher closed; turn *Automatically hide and show the Dock* back on in *System Settings › Desktop & Dock* — the new version leaves it alone.
    - **Coming to v1.0.0**: Raspberry is now built as an outer app (the Dock icon) with the real Raspberry inside it, so macOS may ask for a permission once more. Click *Allow*.
    - **Coming from v0.0.18 or earlier: install this version by hand once** (download the DMG and replace the app). The one-click update in v0.0.18 downloads the new version but cannot swap it in after quitting; it really works from v0.0.19 on.
    - If you had the Free edition: this is now the full Raspberry, with everything the Pro edition had.
@@ -322,6 +329,23 @@ If you like Raspberry, a Star or an Issue helps. Raspberry is free; if you want 
 </p>
 
 ## Versions
+
+### v1.0.1
+
+New:
+
+1. Thirteen interface languages: the *Language* menu has *System Language* (the default) and Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文, with a tick on the chosen one.
+2. Automatic backups of the groups and the order: at most one a day, only when something changed, the newest 20 kept (`Backups/Automatic`); backing up and restoring keep the page of each icon.
+3. A new update window (as in Broccoli): release notes in the window, skip a version; when GitHub's query allowance is used up it reads the web pages instead.
+4. Drag an app out of an open group: the side lists appear, and a glass band above and below the panel puts it back on the main screen.
+5. The Dock stays as you set it by default; turning the two switches off gives your setting back; with the Dock on the left or right everything sits in the middle of the free space, the drag lists stand beside the Dock, and a Dock that changes size is followed.
+6. For AI apps, `get_settings` also reports the interface language and `list_backups` lists the manual and automatic backups apart (still 29 tools).
+
+Fixed:
+
+1. The *Language* menu did not show which language was chosen.
+2. Opening and closing the launcher changed the Dock (earlier versions hid it on opening and showed it on closing, whatever you had).
+3. In Japanese, the buttons of the donation window were cut off.
 
 ### v1.0.0
 

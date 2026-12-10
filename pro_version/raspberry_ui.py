@@ -1061,11 +1061,13 @@ def dock_insets(geometry: QRect) -> tuple:
 
 
 def content_margins(insets) -> tuple:
-    """The launcher's content margins (left, top, right, bottom) for these Dock insets: the usual ones,
-    or DOCK_GAP beyond the Dock where that is more."""
+    """The launcher's content margins (left, top, right, bottom) for these Dock insets. A Dock at a side: the
+    usual side margin beyond it, so the icons, the search and the dots stand in the middle of the part the
+    Dock leaves free (Ryan 2026-12-08, the Dock at the left / right: 「其他按推荐改」; before, the icons moved
+    only a few points and the search and the dots stayed in the middle of the whole screen). A Dock at the
+    bottom: DOCK_GAP above it where that is more than the usual bottom margin."""
     left, bottom, right = (max(0, int(value)) for value in insets)
-    return (max(CONTENT_MARGIN_SIDE, left + DOCK_GAP if left else 0), CONTENT_MARGIN_TOP,
-            max(CONTENT_MARGIN_SIDE, right + DOCK_GAP if right else 0),
+    return (left + CONTENT_MARGIN_SIDE, CONTENT_MARGIN_TOP, right + CONTENT_MARGIN_SIDE,
             max(CONTENT_MARGIN_BOTTOM, bottom + DOCK_GAP if bottom else 0))
 
 

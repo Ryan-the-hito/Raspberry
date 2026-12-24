@@ -42,6 +42,11 @@ must check that "pid" is still running (an app that crashed leaves the card behi
 stays after stop() with "pid": null, "url": "" and no headers: the reader may open the app in the
 background (`open -g -j`), wait for the card to be written again, and then call.
 
+Tools the person switched off: <card dir>/_tools_off.json = {"off": {"<app id>": ["<tool name>", …]}} (an
+assistant app's tool settings write it — Broccoli › Settings › Prompts › Tools). The bridge leaves those
+tools out, and an app's service neither lists nor runs them for another program (tools/list, tools/call);
+call_tool() — the app using its own tools — is not affected.
+
 A tool whose work changes something is registered with mutating=True: its name should then start with
 create_ / update_ / delete_ / remove_ so that a client judging by the name sees it too; it is listed
 with annotations readOnlyHint false. A tool's function gets the arguments as one dict and returns a
@@ -76,6 +81,7 @@ CARD_FOLDER_NAME = 'AppConnectors'
 CARD_DIR_ENV = 'APP_CONNECTORS_DIR'            # another folder (tests; a second set of apps)
 STDIO_FLAG = '--mcp-stdio'
 BRIDGE_SERVER_KEY = 'local-apps'               # the name an AI app's settings give the bridge
+TOOLS_OFF_FILE = '_tools_off.json'             # in the card dir: the tools the person switched off ("_": no card)
 
 CALL_TIMEOUT = 30.0
 BRIDGE_HTTP_TIMEOUT = 660.0                    # a tool may ask for more than CALL_TIMEOUT (10 min at most)
@@ -89,6 +95,54 @@ def default_card_dir():
     if named:
         return os.path.abspath(os.path.expanduser(named))
     return os.path.join(os.path.expanduser('~/Library/Application Support'), FAMILY_FOLDER, CARD_FOLDER_NAME)
+
+
+def tools_off(folder=None):
+    """{app id (lower case): {tool names}} — the tools the person switched off for every other program. Nothing
+    there or unreadable: none is off."""
+    try:
+        with open(os.path.join(folder or default_card_dir(), TOOLS_OFF_FILE), encoding='utf-8') as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    off = data.get('off') if isinstance(data, dict) else None
+    out = {}
+    for app_id, names in (off.items() if isinstance(off, dict) else ()):
+        kept = {str(name) for name in names if isinstance(name, str) and name} if isinstance(names, list) else set()
+        if kept:
+            out[str(app_id).lower()] = kept
+    return out
+
+
+def write_tools_off(off, folder=None):
+    """Writes the switched-off tools ({app id: [tool names]}); none at all takes the file away. True when done."""
+    folder = folder or default_card_dir()
+    path = os.path.join(folder, TOOLS_OFF_FILE)
+    off = {str(app_id): sorted({str(name) for name in names if name})
+           for app_id, names in (off or {}).items() if app_id and names}
+    off = {app_id: names for app_id, names in off.items() if names}
+    if not off:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        return True
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+            json.dump({'off': off}, handle, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def this_program_stdio():
@@ -192,10 +246,18 @@ class AppMcpHost:
         if method == 'ping':
             return _rpc_result(rid, {})
         if method == 'tools/list':
-            return _rpc_result(rid, {'tools': self._tool_list()})
+            off = self._switched_off()
+            return _rpc_result(rid, {'tools': [tool for tool in self._tool_list() if tool['name'] not in off]})
         if method == 'tools/call':
-            return _rpc_result(rid, self._call(str(params.get('name') or ''), params.get('arguments')))
+            name = str(params.get('name') or '')
+            if name in self._switched_off():
+                return _rpc_result(rid, _text_result('The person switched the tool %r off.' % name, error=True))
+            return _rpc_result(rid, self._call(name, params.get('arguments')))
         return _empty_list_answer(rid, method) or _rpc_error(rid, -32601, 'Method not found: %s' % method)
+
+    def _switched_off(self):
+        """This app's tools the person switched off for other programs (TOOLS_OFF_FILE)."""
+        return tools_off(self.card_dir or None).get(self.app_id.lower(), set())
 
     # ---- the service
     def start(self, run_on_main=None, launch=None, card_dir=None, stdio=None):
@@ -506,8 +568,9 @@ def _prefix(name):
 def bridge_tools(folder=None):
     """What the bridge offers: [(public name, card id, tool name, tool as listed)] for every usable card.
     The public name is "<app>_<tool>" (letters, digits, _ only; 64 at most) so the tools of different apps
-    never share a name."""
+    never share a name. A tool the person switched off (TOOLS_OFF_FILE) is not offered."""
     out, taken, prefixes = [], set(), set()
+    off = tools_off(folder)
     for card in read_cards(folder):
         base = prefix = _prefix(card.get('name') or card['id'])
         n = 2
@@ -515,10 +578,11 @@ def bridge_tools(folder=None):
             prefix = '%s%d' % (base, n)
             n += 1
         prefixes.add(prefix)
+        card_off = off.get(str(card['id']).lower(), ())
         for tool in card.get('tools') or []:
-            if not isinstance(tool, dict) or not tool.get('name'):
+            if not isinstance(tool, dict) or not tool.get('name') or str(tool['name']) in card_off:
                 continue
-            public = re.sub(r'[^A-Za-z0-9_-]', '_', '%s_%s' % (prefix, tool['name']))[:64]
+            public =re.sub(r'[^A-Za-z0-9_-]', '_', '%s_%s' % (prefix, tool['name']))[:64]
             if public in taken:
                 continue
             taken.add(public)

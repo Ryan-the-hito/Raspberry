@@ -17,6 +17,7 @@ complete by itself: nothing here reads or writes another app's files; everything
   write_text_atomic / write_json_atomic / read_json   settings files that are never left half written.
   keep_window_on_its_spaces(ns_window) right before a window marked "on every Space" is shown: one the system
                                        took off every Space meanwhile is put back, or it would not be drawn.
+  system_ui_language(available)        "Follow the system": the first of the Mac's languages the app has.
 No Qt widgets here; Qt Core / Network only where needed.
 """
 import faulthandler
@@ -659,6 +660,59 @@ def keep_window_on_its_spaces(ns_window, label='window') -> str:
             return 'lost'
     _later(lambda: _note_if_up(ns_window))      # remembered as "shown before" once it is up
     return ''
+
+
+# ── the Mac's language ("Follow the system") ─────────────────────────────────────────────────────────────
+def preferred_languages() -> list:
+    """The Mac's languages in the user's order (System Settings › General › Language & Region; a language chosen
+    there for this app alone comes first), e.g. ['zh-Hant-US', 'en-US', 'ja-US'].
+    Not QLocale.system().name(): that is the language the running bundle itself is localized into, and from
+    source (Python.app) or a .app that declares no localizations it is always English — "Follow the system" then
+    stayed English on a Mac set to Chinese (2026-12-19)."""
+    try:
+        import Foundation
+        names = [str(name) for name in (Foundation.NSLocale.preferredLanguages() or [])]
+        if names:
+            return names
+    except Exception:
+        pass
+    try:
+        from PyQt6.QtCore import QLocale
+        return [str(name) for name in QLocale.system().uiLanguages()]
+    except Exception:
+        return []
+
+
+def _app_language_for(name: str, available) -> str:
+    """The one of `available` (codes like 'en', 'de', 'ja_JP', 'pt_BR', 'zh_CN', 'zh_TW') for a system language
+    name ('zh-Hant-US', 'zh-HK', 'pt-PT', 'ja-US' …); '' when the app does not have it. Chinese is Traditional
+    for a Traditional script or Taiwan / Hong Kong / Macao, and Traditional never stands in for Simplified (or
+    back), as on macOS; another language takes the code of the same region when there is one, else its first."""
+    parts = str(name or '').replace('-', '_').split('_')
+    language = parts[0].lower()
+    if not language:
+        return ''
+    if language == 'zh':
+        rest = {part.lower() for part in parts[1:]}
+        wanted = 'zh_TW' if rest & {'hant', 'tw', 'hk', 'mo'} else 'zh_CN'
+        return wanted if wanted in available else ''
+    same = [str(code) for code in available if str(code).split('_')[0].lower() == language]
+    regions = {part.upper() for part in parts[1:]}
+    for code in same:
+        if '_' in code and code.split('_', 1)[1].upper() in regions:
+            return code
+    return same[0] if same else ''
+
+
+def system_ui_language(available, fallback: str = 'en') -> str:
+    """The interface language for "Follow the system": the first of the Mac's languages (preferred_languages())
+    that is one of `available` — macOS's own rule, so when the first is not there the next one in the list is
+    taken; `fallback` when none is."""
+    for name in preferred_languages():
+        code = _app_language_for(name, available)
+        if code:
+            return code
+    return fallback
 
 
 # ── free space before an update is installed ──────────────────────────────────────────────────────────

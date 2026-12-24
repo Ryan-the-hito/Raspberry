@@ -3,10 +3,12 @@
 
 block_cipher = None
 
-# Last synced from the source folder 2026-12-09: Raspberry/pro/Raspberry_v1.0.1 (= 1.0.0new7 + the version: automatic backups,
-# the update window as Broccoli's, dragging out of a group, the Dock as this Mac has it, thirteen interface languages).
-# New to bundle: app_backup.py (next to Raspberry.py) and ten more translations (de es fr it pt_BR tr ru th ko zh_TW .qm).
-# Nothing new to sign. Replaced files: ~/Downloads/Raspberrynew_backup_20261209_1.0.1 (before that: …_backup_20261204_1.0.0new3).
+# Last synced from the source folder 2026-12-24: Raspberry/pro/Raspberry_v1.0.2 (= 1.0.1new2 + the version: "System Language"
+# reads the Mac's language list, the look flips between light and dark in a growing circle (glass_kit), tools the person
+# switched off are not offered to other programs (app_mcp_host)). Nothing new to bundle, nothing new to sign.
+# Replaced files: ~/Downloads/Raspberrynew_backup_20261224_1.0.2.
+# 2026-12-09 (1.0.1): bundled since then: app_backup.py (next to Raspberry.py) and ten more translations
+# (de es fr it pt_BR tr ru th ko zh_TW .qm).
 # 1.0.0 is built in two steps: `pyinstaller --clean --noconfirm Raspberry.spec` (→ dist/Raspberry Agent.app), then
 # `./make_raspberry_app.sh dist` (→ dist/Raspberry.app = what is shipped); the signing commands are at the top of
 # make_raspberry_app.sh.

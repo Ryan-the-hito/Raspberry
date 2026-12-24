@@ -12,7 +12,7 @@
 
 **Raspberry is a full-screen app launcher for the Mac: the Launchpad you knew, with your own groups, rebuilt in Liquid Glass.** Click its Dock icon and every app on your Mac is there on the blurred wallpaper; click a group and it opens as a pane of glass. You sort things by right-click, by dragging or from the keyboard, and Raspberry keeps your groups, their order and your pages in plain files on your own Mac.
 
-Latest version: **v1.0.1** · Interface languages: 13 (Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文), following the system by default
+Latest version: **v1.0.2** · Interface languages: 13 (Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文), following the system by default
 
 From v0.0.17 on there is **one Raspberry**. The Free and Pro editions have been merged: everything the Pro edition had (importing your Launchpad groups, backups, languages, aliases, drag sorting) is in the one download.
 
@@ -45,7 +45,7 @@ Raspberry brings it back, and fixes three things that were never good in the ori
 - **Groups are small panes of glass** with the first nine icons on them. A click opens the group as a glass panel that grows out of its tile; everything behind it blurs and gets darker.
 - **The page dots sit in a glass capsule** at the bottom, large enough to click.
 - **The whole screen is Raspberry's**, as it was with Launchpad: the menu bar is covered while the launcher is open. Move the mouse to the top edge and the menu bar is back, so Raspberry's own menus and the system's icons stay within reach.
-- Light and dark appearance both follow the system.
+- Light and dark appearance both follow the system. When it changes while the launcher is open, the new look opens out of a circle until it fills the screen.
 - Right-click menus, alerts and the About / Update / Guide windows are the system's own.
 
 ### Groups
@@ -141,11 +141,12 @@ Raspberry offers its functions as a set of 29 tools (MCP), so an AI can manage y
 - **With [Broccoli](https://github.com/Ryan-the-hito/Broccoli) on the same Mac**, the tools attach to Broccoli by themselves; nothing to set up. When Raspberry is not running, it is opened in the background when needed, without showing the launcher.
 - **Other AI apps** (Claude Desktop, Claude Code, Cursor, Codex and so on): click *Actions › 🔌 Use in other AI apps…*. The setup is copied; paste it into that app's MCP settings. Once is enough: the tools of the author's other apps on this Mac (Tomato, Broccoli, Watermelon, Strawberry) come along.
 - **What AI does not get**: restoring a backup, clearing all groups, importing from Launchpad, clearing the icon cache, *Show on all Spaces* and the language (`get_settings` reads which language is in use but cannot change it). These stay in the menu. Read-only tools are used directly; for tools that change something, the AI app decides whether to ask you first.
+- **Tools you do not want AI to use can be switched off** in Broccoli (2.0.24 or later) under *Settings › Prompts › Tools*; other AI apps cannot use them then either.
 - The service runs on this Mac only (127.0.0.1), with a new password at every start.
 
 ### Interface languages
 
-The *Language* menu: *System Language* (the default) or one of 13 languages (Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文). The chosen one has a tick and shows once Raspberry is opened again. With *System Language*, a Mac language not in the list shows English.
+The *Language* menu: *System Language* (the default) or one of 13 languages (Deutsch / English / Español / Français / Italiano / Português (Brasil) / Türkçe / Русский / ไทย / 한국어 / 日本語 / 简体中文 / 繁體中文). The chosen one has a tick and shows once Raspberry is opened again. With *System Language*, when the Mac's first language is not in the list, the next one in *System Settings › General › Language & Region* that Raspberry has is used, and English only when there is none.
 
 ### One-click update
 
@@ -253,7 +254,7 @@ https://github.com/user-attachments/assets/e783b225-b88b-4d3e-8642-3202b0f5c1cd
 
 ## Download and install
 
-1. Open the [latest release](https://github.com/Ryan-the-hito/Raspberry/releases/latest) and download the `.dmg` file under *Assets* (for example `Raspberry_v1.0.1.dmg`).
+1. Open the [latest release](https://github.com/Ryan-the-hito/Raspberry/releases/latest) and download the `.dmg` file under *Assets* (for example `Raspberry_v1.0.2.1.dmg`).
 2. Open the DMG and drag Raspberry into the Applications folder.
 3. Open Raspberry. On the first start it indexes your apps and their icons; this can take up to a few minutes. Please wait and do not quit it. It does not happen again afterwards.
 4. Permissions, in *System Settings › Privacy & Security*:
@@ -329,6 +330,19 @@ If you like Raspberry, a Star or an Issue helps. Raspberry is free; if you want 
 </p>
 
 ## Versions
+
+### v1.0.2
+
+New:
+
+1. When the Mac turns dark or light while the launcher is open, the new look opens out of a circle; the strip over the menu bar changes with it.
+2. *System Language*: when the Mac's first language is not one of the thirteen, the next one in its list that Raspberry has is used, and English only when there is none.
+3. A Raspberry tool switched off in Broccoli (*Settings › Prompts › Tools*) is no longer offered to other AI apps either (still 29 tools, all on by default).
+
+Fixed:
+
+1. The message after an update that could not be installed had two full stops in Chinese and Japanese.
+2. With an interface language other than English, the right-click menu of a text box had lost the system's Siri row at the top.
 
 ### v1.0.1
 

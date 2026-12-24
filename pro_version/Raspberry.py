@@ -213,7 +213,7 @@ def _automatic_backup_when_due():
 
 AUTO_BACKUP = app_backup.Checker(_automatic_backup_when_due, name='raspberry-backup')
 
-VERSION = "1.0.1"       # 2026-12-09: 1.0.0 was released on 12-05; new4–new7 came after (Ryan: 「raspberry 这边打包检查」)
+VERSION = "1.0.2"       # 2026-12-24: 1.0.1 was released on 12-09; new1–new2 came after (Ryan: 「更新版本號然後做打包檢查吧」)
 NAME = 'Raspberry'      # one Raspberry now: no "Pro" in any name (Ryan 2026-11-18)
 
 os.environ["QT_QUICK_BACKEND"] = "metal"
@@ -581,9 +581,8 @@ def resolve_ui_language_code(setting: str) -> str:
     setting = str(setting or '').strip()
     if setting in RASPBERRY_UI_LANGUAGE_CODES:
         return setting
-    try:
-        locale = QLocale.system()
-        return ui_language_code_for_locale(locale.name(), locale.script() == QLocale.Script.TraditionalHanScript)
+    try:    # the Mac's language list, not QLocale.system().name() (always English from source, 2026-12-19)
+        return app_desktop.system_ui_language(RASPBERRY_UI_LANGUAGE_CODES)
     except Exception:
         return 'en'
 
@@ -10580,7 +10579,9 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
             return 'updated', ''
         if record.get('status') == 'failed':
             return 'failed', _ut('The last update could not be installed ({reason}). Click Install Update to try again.').format(
-                reason=str(record.get('reason') or '?'))
+                # the reason is often a sentence of its own: its full stop went inside the brackets, right
+                # before the sentence's own ("（下载已取消。）。")
+                reason=str(record.get('reason') or '').strip().rstrip('。．.！!') or '?')
         return '', ''
 
     def checkupdate(self, *, popup_when_ready: bool = False):
@@ -10746,7 +10747,7 @@ class WindowUpdate(QWidget):  # 增加更新页面（Check for Updates）
             self._reset_install_controls()
             self.install_status_lbl.setText(
                 _ut("Can't install automatically ({reason}). The installer is open: drag Raspberry into Applications.")
-                .format(reason=pending.get('reason', '')))
+                .format(reason=str(pending.get('reason') or '').strip().rstrip('。．.！!')))   # no 。）。
             return
         global _RASPBERRY_PENDING_UPDATE_INSTALL
         _RASPBERRY_PENDING_UPDATE_INSTALL = pending

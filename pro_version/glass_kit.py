@@ -559,6 +559,47 @@ def _mirror_qmenu_to_nsmenu(menu, target, flat, shown_menus):
     return native
 
 
+def _system_word_for_copy() -> str:
+    """What AppKit itself calls "Copy" in the language this process runs its system parts in (English for an app
+    without language folders, whatever language the app's own texts are in)."""
+    try:
+        word = AppKit.NSBundle.bundleForClass_(AppKit.NSMenu).localizedStringForKey_value_table_('Copy', 'Copy', 'MenuCommands')
+        return str(word or 'Copy')
+    except Exception:
+        return 'Copy'
+
+
+def _qmenu_copy_titles() -> set:
+    """The names a "Copy" item has in the app's language: the app's own, Qt's text boxes', the web view's."""
+    names = {_tr('Copy'), 'Copy'}
+    for context, text in (('QWidgetTextControl', '&Copy'), ('QLineEdit', '&Copy'), ('RenderViewContextMenuQt', 'Copy')):
+        names.add(QCoreApplication.translate(context, text))
+    return {_native_menu_title(name) for name in names if name}
+
+
+def _keep_ask_siri_row(menu, native):
+    """(2026-12-21) macOS puts its "Ask Siri" row on top of a context menu only when it finds an item with ITS word
+    for Copy by name (tried: the action copy: or an identifier do not count, the name does). In an interface
+    language other than the system parts' the item is called "拷貝" / "コピー" … and the row was gone (Ryan: "右键
+    上面的 Siri 就没了"). A hidden item with the system's word brings it back; what is shown stays as it is."""
+    try:
+        word = _system_word_for_copy()
+        shown = [str(native.itemAtIndex_(i).title()) for i in range(int(native.numberOfItems()))]
+        if word in shown:
+            return
+        names = _qmenu_copy_titles()
+        has_copy = any(a.objectName() == 'edit-copy' or _native_menu_title(a.text()) in names
+                       for a in menu.actions() if a.isVisible() and not a.isSeparator())
+        if not has_copy:
+            return
+        extra = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(word, None, '')
+        extra.setHidden_(True)
+        extra.setEnabled_(False)
+        native.addItem_(extra)
+    except Exception:
+        logging.exception('Keeping the Ask Siri row failed.')
+
+
 def _native_menu_host_widget(menu, global_pos):
     host = QApplication.widgetAt(global_pos)
     if host is None or isinstance(host, QMenu):
@@ -649,6 +690,8 @@ def exec_native_qmenu(menu, global_pos, presentation=None, positioning_action=No
                     native.insertItem_atIndex_(item, 0)
         if presentation == 'dropdown':
             context = False
+        if context:
+            _keep_ask_siri_row(menu, native)
         if min_width:
             native.setMinimumWidth_(float(min_width))
         if dark:
@@ -952,10 +995,11 @@ def standard_widget_menu(obj):
     return None
 
 
-def use_native_preview_context_menu(view):
+def use_native_preview_context_menu(view, extra=None):
     """A web view that only shows a rendered page (notes / Markdown preview): Copy, Copy Link,
     Select All as a system menu, like a read-only text box. No Back / Reload / View page source.
-    The item texts are QtWebEngine's own."""
+    The item texts are QtWebEngine's own. extra(menu): the app adds its own items below them
+    (2026-12-19: the preview's translation items, preview_translate.add_menu_items)."""
     def show(pos, v=view):
         try:
             page = v.page()
@@ -973,6 +1017,11 @@ def use_native_preview_context_menu(view):
         menu.addSeparator()
         select_all = menu.addAction(page.action(web.SelectAll).text())
         select_all.triggered.connect(lambda _=False, p=page: p.triggerAction(web.SelectAll))
+        if extra is not None:
+            try:
+                extra(menu)
+            except Exception:
+                logging.exception('The preview menu could not add its own items.')
         style_broccoli_context_menu(menu)
         try:
             menu.exec(v.mapToGlobal(pos))
@@ -1765,6 +1814,275 @@ def set_window_glass_fade(top, top_px=0.0, bottom_px=0.0):
         layer.set_fade(top_px, bottom_px)
 
 
+# ── The look flips between light and dark: the new look opens as a growing circle (style book 5.6.5) ──
+# Ryan 2026-12-20: "从你点击的那个位置逐渐放大，有一个像圆形从小到大一直铺满整个页面的感觉……圆的里面，变成新的主题颜色"、
+# "因为它动画有一定时间，这样你就可以给后面的程序做一个准备"、"整體深淺主題切換的時候也可以參考這種動畫"、
+# "做好了還可以推廣到其他幾個 app".
+THEME_REVEAL_SECONDS = 0.45         # the circle from a point to the whole window
+THEME_REVEAL_HOLD_MS = 50           # a page switch: the new page is drawn under the old picture first
+THEME_REVEAL_SYSTEM_HOLD_MS = 300   # the Mac went light / dark: web pages in the window need longer to follow
+
+
+def own_window_picture(widget):
+    """One of the app's own windows as the window server shows it right now (glass included), or None.
+    An app's own windows need no Screen Recording permission."""
+    if objc is None or AppKit is None or widget is None:
+        return None
+    window = _broccoli_own_ns_window(widget)
+    if window is None:
+        return None
+    try:
+        import Quartz
+        image = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectNull, Quartz.kCGWindowListOptionIncludingWindow, int(window.windowNumber()),
+            Quartz.kCGWindowImageBoundsIgnoreFraming | Quartz.kCGWindowImageBestResolution)
+        if image is None or Quartz.CGImageGetWidth(image) < 2 or Quartz.CGImageGetHeight(image) < 2:
+            return None
+        return image
+    except Exception:
+        logging.exception('Taking a picture of the window failed; its look changes without the circle.')
+        return None
+
+
+class WindowThemeReveal:
+    """The picture of the window as it was lies over the window (a view of the system's on top of everything in
+    it, glass too; it never takes the mouse); the look is changed under it; then a round hole grows in the picture
+    from `origin` until nothing of it is left. The system draws the growing (Core Animation), so it stays smooth
+    while the program is busy with the new look. No picture / Reduce Motion → begin() is False and the change is
+    the plain one."""
+
+    def __init__(self, window):
+        self._window_ref = weakref.ref(window)
+        self._view = None
+        self._origin = QPointF()
+        self._reach = None      # how far the circle grows, when several windows share one circle
+        self._generation = 0
+
+    def running(self) -> bool:
+        return self._view is not None
+
+    def share_circle(self, reach: float):
+        """Several windows of the app open as ONE circle (the same middle on the screen): they all grow to the
+        size the leading window needs, in the same time, so the circle's edge runs through them as one line and
+        the leading window opens at its usual pace. A window further away than that keeps its old picture until
+        the circle is done."""
+        self._reach = float(reach)
+
+    def reach(self) -> float:
+        """From the circle's middle to the furthest corner of this window (after begin())."""
+        top = self._window_ref()
+        if top is None or self._view is None:
+            return 0.0
+        bounds = self._view.bounds()
+        width, height = float(bounds.size.width), float(bounds.size.height)
+        return max(math.hypot(self._origin.x() - px, self._origin.y() - py) for px in (0.0, width) for py in (0.0, height)) + 2.0
+
+    def begin(self, origin=None, image=None, flush=True) -> bool:
+        """Before the look changes. `origin` = the circle's middle in the window's own points (it may lie outside
+        the window); without one: the mouse when it is on the window, otherwise the window's middle."""
+        self.finish()
+        self._reach = None
+        top = self._window_ref()
+        if top is None or objc is None or AppKit is None or BroccoliGlassContainerView is None:
+            return False
+        try:
+            if not top.isVisible() or top.isMinimized():
+                return False
+            if bool(AppKit.NSWorkspace.sharedWorkspace().accessibilityDisplayShouldReduceMotion()):
+                return False
+            if origin is None:
+                at = top.mapFromGlobal(QCursor.pos())
+                origin = QPointF(at) if top.rect().contains(at) else QPointF(top.rect().center())
+            if image is None:
+                image = own_window_picture(top)
+            if image is None:
+                return False
+            import Quartz
+            root = objc.objc_object(c_void_p=int(top.winId()))
+            frame_view = root.superview()
+            if frame_view is None:
+                return False
+            view = BroccoliGlassContainerView.alloc().initWithFrame_(frame_view.bounds())
+            view.setWantsLayer_(True)
+            view.setAutoresizingMask_(int(getattr(AppKit, 'NSViewWidthSizable', 2)) | int(getattr(AppKit, 'NSViewHeightSizable', 16)))
+            view.layer().setContentsGravity_('resize')
+            view.layer().setContents_(image)
+            frame_view.addSubview_positioned_relativeTo_(view, int(getattr(AppKit, 'NSWindowAbove', 1)), None)
+            # where the circle starts, in the picture's own layer
+            root_frame = root.frame()
+            x = float(root_frame.origin.x) + float(origin.x())
+            from_top = float(origin.y())
+            if not frame_view.isFlipped():
+                from_top += float(frame_view.bounds().size.height) - (float(root_frame.origin.y) + float(root_frame.size.height))
+            else:
+                from_top += float(root_frame.origin.y)
+            self._origin = QPointF(x, from_top)
+            self._view = view
+            if flush:
+                Quartz.CATransaction.flush()    # the old picture is up before Qt draws the new look
+            return True
+        except Exception:
+            logging.exception('The picture for the change of look could not be put up; it changes without the circle.')
+            self.finish()
+            return False
+
+    def open_soon(self, hold_ms=THEME_REVEAL_HOLD_MS):
+        """After the look is changed."""
+        generation = self._opening()
+        QTimer.singleShot(int(hold_ms), lambda: self._open(generation))
+
+    def _opening(self) -> int:
+        self._generation += 1
+        return self._generation
+
+    def _open(self, generation, flush=True):
+        view = self._view
+        if view is None or generation != self._generation:
+            return
+        try:
+            import Quartz
+            layer = view.layer()
+            bounds = layer.bounds()
+            width, height = float(bounds.size.width), float(bounds.size.height)
+            cx = self._origin.x()
+            cy = self._origin.y() if layer.isGeometryFlipped() else height - self._origin.y()
+            reach = max(math.hypot(cx - px, cy - py) for px in (0.0, width) for py in (0.0, height)) + 2.0
+            if self._reach is not None:
+                reach = self._reach
+
+            def holed(radius):
+                path = Quartz.CGPathCreateMutable()
+                Quartz.CGPathAddRect(path, None, bounds)
+                Quartz.CGPathAddEllipseInRect(path, None, Quartz.CGRectMake(cx - radius, cy - radius, radius * 2.0, radius * 2.0))
+                return path
+
+            mask = Quartz.CAShapeLayer.layer()
+            mask.setFrame_(bounds)
+            mask.setFillRule_('even-odd')
+            mask.setPath_(holed(reach))
+            grow = Quartz.CABasicAnimation.animationWithKeyPath_('path')
+            grow.setFromValue_(holed(1.0))
+            grow.setToValue_(holed(reach))
+            grow.setDuration_(THEME_REVEAL_SECONDS)
+            # (without it, the frame before the growing starts showed the mask as it is at the end — the whole
+            #  window in the new look for one frame, then the old picture with a tiny hole: 3 of 26 switches)
+            grow.setFillMode_('backwards')
+            grow.setTimingFunction_(Quartz.CAMediaTimingFunction.functionWithControlPoints____(0.4, 0.0, 0.2, 1.0))
+            mask.addAnimation_forKey_(grow, 'reveal')
+            layer.setMask_(mask)
+            if flush:
+                Quartz.CATransaction.flush()
+            QTimer.singleShot(int(THEME_REVEAL_SECONDS * 1000) + 40, lambda: self._done(generation))
+        except Exception:
+            logging.exception('The circle of the change of look could not be started.')
+            self.finish()
+
+    def _done(self, generation):
+        if generation == self._generation:
+            self.finish()
+
+    def finish(self):
+        view, self._view = self._view, None
+        self._generation += 1
+        if view is not None:
+            try:
+                view.removeFromSuperview()
+            except Exception:
+                pass
+
+
+def window_theme_reveal(top):
+    """The window's one reveal (made the first time)."""
+    reveal = getattr(top, '_window_theme_reveal', None)
+    if reveal is None:
+        reveal = top._window_theme_reveal = WindowThemeReveal(top)
+    return reveal
+
+
+_THEME_REVEAL_LAST_DARK = []
+
+
+def begin_system_theme_reveals(dark: bool, windows=None) -> list:
+    """Call before the app puts on the light / dark look, and open_theme_reveals() with the answer after. Only
+    when the look really changed since the last call (the first call, at start-up, never shows a circle). The
+    visible windows of the app (or `windows`) open as ONE circle: its middle is the mouse when it is on one of
+    them, otherwise the middle of the biggest one, and it grows as far as that window needs; small windows (a
+    strip over the menu bar, an edge strip) keep their old picture until that circle reaches them, instead of
+    changing ahead of it (Raspberry, 2026-12-20)."""
+    dark = bool(dark)
+    first = not _THEME_REVEAL_LAST_DARK
+    changed = (not first) and _THEME_REVEAL_LAST_DARK[0] != dark
+    _THEME_REVEAL_LAST_DARK[:] = [dark]
+    if not changed:
+        return []
+    tops = []
+    for top in (QApplication.topLevelWidgets() if windows is None else windows):
+        try:
+            if top is not None and top.isWindow() and top.isVisible() and not top.isMinimized() \
+                    and top.width() >= 4 and top.height() >= 4:
+                tops.append(top)
+        except Exception:
+            continue
+    if not tops:
+        return []
+    cursor = QCursor.pos()
+    lead = next((top for top in tops if top.frameGeometry().contains(cursor)), None)
+    if lead is not None:
+        middle = cursor
+    else:
+        lead = max(tops, key=lambda top: top.width() * top.height())
+        middle = lead.mapToGlobal(lead.rect().center())
+    # all the old pictures first, then all of them up at once: putting the first one up lets the system show
+    # what it has already changed by itself (its own glass), and a picture taken after that is the new look
+    pictures = [(top, own_window_picture(top)) for top in tops]
+    started, lead_reveal = [], None
+    for top, picture in pictures:
+        if picture is None:
+            continue
+        try:
+            reveal = window_theme_reveal(top)
+            if reveal.begin(QPointF(top.mapFromGlobal(middle)), image=picture, flush=False):
+                started.append(reveal)
+                if top is lead:
+                    lead_reveal = reveal
+        except Exception:
+            logging.exception('A window goes light / dark without the circle.')
+    if started:
+        try:
+            import Quartz
+            Quartz.CATransaction.flush()
+        except Exception:
+            pass
+    if len(started) > 1:
+        reach = lead_reveal.reach() if lead_reveal is not None else max(reveal.reach() for reveal in started)
+        for reveal in started:
+            reveal.share_circle(reach)
+    return started
+
+
+def theme_reveal_start_look(dark: bool):
+    """The look the app starts with (once, at start-up): the first switch after it has its circle."""
+    if not _THEME_REVEAL_LAST_DARK:
+        _THEME_REVEAL_LAST_DARK.append(bool(dark))
+
+
+def open_theme_reveals(reveals, hold_ms=THEME_REVEAL_SYSTEM_HOLD_MS):
+    """All of them in the same moment (one timer, one hand-over to the system): they are one circle."""
+    opening = [(reveal, reveal._opening()) for reveal in reveals or []]
+    if not opening:
+        return
+
+    def open_all():
+        for reveal, generation in opening:
+            reveal._open(generation, flush=False)
+        try:
+            import Quartz
+            Quartz.CATransaction.flush()
+        except Exception:
+            pass
+    QTimer.singleShot(int(hold_ms), open_all)
+
+
 class ChildLiquidGlass(QObject):
     """An NSGlassEffectView (and/or a soft shadow) under a child widget, in its window's
     _WindowGlassLayer: same rectangle (minus `inset`), same visibility, following moves /
@@ -1922,6 +2240,22 @@ try:
 except Exception:
     BroccoliPassThroughGlassView = None
 
+if BroccoliPassThroughGlassView is not None:
+    class BroccoliPassThroughPictureView(AppKit.NSView):
+        """No glass: only holds a widget's own picture, at the same height as the glass views (attach_inwindow_picture).
+        It answers the few glass calls InWindowLiquidGlass makes."""
+
+        def hitTest_(self, point):
+            return None
+
+        def setContentView_(self, view):
+            self.addSubview_(view)
+
+        def setCornerRadius_(self, radius):
+            pass
+else:
+    BroccoliPassThroughPictureView = None
+
 _INWINDOW_GLASS_BY_WINDOW = {}
 _GLASS_OCCLUDERS = weakref.WeakSet()
 _GLASS_RENDER_STACK = []   # widgets whose glass image is being rendered right now
@@ -2045,6 +2379,7 @@ def restack_window_glass(top):
     except RuntimeError:
         return
     above = int(getattr(AppKit, 'NSWindowAbove', 1)) if AppKit is not None else 1
+    order.sort(key=lambda helper: 0 if helper.at_back else 1)   # (a stable sort: Qt's order within each group)
     for helper in order:
         try:
             view = helper.glass.superview()
@@ -2338,7 +2673,7 @@ class InWindowLiquidGlass(QObject):
     tints then only tint, like hover_tint (a style switch would drop the look)."""
 
     def __init__(self, widget, radius_for, dark_for=None, rect_for=None, wanted_for=None, tint_for=None,
-                 hover_tint=False, look=None):
+                 hover_tint=False, look=None, picture_only=False):
         super().__init__(widget)
         self._widget_ref = weakref.ref(widget)          # weakly, as in ChildLiquidGlass (2026-11-28)
         self._top_ref = weakref.ref(widget.window())
@@ -2365,7 +2700,8 @@ class InWindowLiquidGlass(QObject):
         self._win_id = int(self._top.winId())
         self._gate = _GlassPaintGate(self)
         self._gated = set()
-        self.glass = BroccoliPassThroughGlassView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 1, 1))
+        view_class = BroccoliPassThroughPictureView if picture_only else BroccoliPassThroughGlassView
+        self.glass = view_class.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 1, 1))
         if look is not None:
             _set_glass_look(self.glass, look)   # before it is first shown: no frosted flash
         self.content = AppKit.NSView.alloc().initWithFrame_(AppKit.NSMakeRect(0, 0, 1, 1))
@@ -2373,7 +2709,7 @@ class InWindowLiquidGlass(QObject):
         self.content.layer().setContentsGravity_('resize')
         self.glass.setContentView_(self.content)
         self.glass.setHidden_(True)
-        objc.objc_object(c_void_p=self._win_id).addSubview_(self.glass)
+        self._stack_glass(objc.objc_object(c_void_p=self._win_id))
         _INWINDOW_GLASS_BY_WINDOW.setdefault(id(self._top), []).append(self)
         self._restack_descendants()
         _glass_reaper().watch(widget, ('inwindow', id(self._top), self.glass, self))
@@ -2475,11 +2811,28 @@ class InWindowLiquidGlass(QObject):
         if kind in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
             self.sync()
         elif kind == QEvent.Type.ZOrderChange and obj is self._widget and self.glass.superview() is not None:
-            self.glass.superview().addSubview_positioned_relativeTo_(self.glass, int(getattr(AppKit, 'NSWindowAbove', 1)), None)
+            self._stack_glass(self.glass.superview())
             self._restack_descendants()
         elif kind == QEvent.Type.ZOrderChange:
             self.sync()   # an ancestor was raised / lowered: an overlay may now be under it, or over it
         return False
+
+    @property
+    def at_back(self) -> bool:
+        """The widget says `_glass_stays_at_back = True`: content that scrolls (the step cards in a conversation). Its
+        glass lies under every other in-window glass, however often the widget is shown or raised (2026-12-14)."""
+        return bool(getattr(self._widget, '_glass_stays_at_back', False))
+
+    def _stack_glass(self, root):
+        """On top of the window's glass; glass that stays at the back: right under the lowest of the others."""
+        if self.at_back:
+            others = [helper.glass for helper in list(_INWINDOW_GLASS_BY_WINDOW.get(id(self._top), []))
+                      if helper is not self and not helper.at_back]
+            lowest = next((view for view in (root.subviews() or []) if any(view is glass for glass in others)), None)
+            if lowest is not None:
+                root.addSubview_positioned_relativeTo_(self.glass, int(getattr(AppKit, 'NSWindowBelow', -1)), lowest)
+                return
+        root.addSubview_positioned_relativeTo_(self.glass, int(getattr(AppKit, 'NSWindowAbove', 1)), None)
 
     def _restack_descendants(self):
         """Glass of controls inside this widget (a bar's buttons) stays above this glass."""
@@ -2498,7 +2851,7 @@ class InWindowLiquidGlass(QObject):
             if win_id != self._win_id or self.glass.superview() is None:   # window recreated
                 self._win_id = win_id
                 _want_active_glass(_broccoli_own_ns_window(top), top)
-                objc.objc_object(c_void_p=win_id).addSubview_(self.glass)
+                self._stack_glass(objc.objc_object(c_void_p=win_id))
                 _schedule_restack_window_glass(top)   # it lands on top: back into Qt's order
             want = bool(widget.isVisible() and top.isVisible() and not _inwindow_glass_occluded(widget, top)
                         and (self._wanted_for is None or self._wanted_for()))
@@ -2743,6 +3096,24 @@ def attach_inwindow_liquid_glass(widget, radius_for, dark_for=None, rect_for=Non
         # it turned on inside its constructor, before the widget held it: the caret switch
         # then found no glass (a glass search field kept Qt's white caret)
         _sync_glass_carets(widget)
+    return helper
+
+
+def attach_inwindow_picture(widget):
+    """A widget Qt paints itself (no glass: thin marks, a solid list) that must stay visible over in-window glass.
+    Qt's painting always lies under system glass, whatever raise_() says; so its picture goes into a plain view at
+    the glass's height. It looks exactly as before (2026-12-14: the question rail under the step cards)."""
+    if not inwindow_glass_available():
+        return None
+    existing = getattr(widget, '_broccoli_inwindow_glass', None)
+    if existing is not None:
+        return existing
+    try:
+        helper = InWindowLiquidGlass(widget, lambda: 0.0, picture_only=True)
+    except Exception:
+        logging.exception('The picture over the glass for %s failed.', type(widget).__name__)
+        return None
+    widget._broccoli_inwindow_glass = helper
     return helper
 
 
@@ -4952,10 +5323,59 @@ class PillNavBar(QWidget):
             self._pill_rect = r
             self.update()
 
+    # ── 藏起来的 Tab（Broccoli 2026-12-19：右键标签栏选显示哪些，样式书 5.6）──────────
+    def set_hidden_tabs(self, indices):
+        """Leaves these tabs out of the bar; the others share its width. The current tab always shows."""
+        hidden = set()
+        for index in indices or ():
+            try:
+                index = int(index)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= index < len(self._buttons) and index != self._current:
+                hidden.add(index)
+        if len(hidden) >= len(self._buttons):
+            return
+        changed = False
+        for i, btn in enumerate(self._buttons):
+            if btn.isHidden() != (i in hidden):
+                btn.setHidden(i in hidden)
+                changed = True
+        if changed:
+            self._relayout_tabs()
+
+    def hidden_tabs(self):
+        return [i for i, btn in enumerate(self._buttons) if btn.isHidden()]
+
+    def _relayout_tabs(self):
+        layout = self.layout()
+        if layout is not None:
+            layout.invalidate()
+            layout.activate()
+        self._anim_timer.stop()
+        self._anim_progress = 1.0
+        self._init_pill()
+        self.update()
+        helper = getattr(self, '_broccoli_inwindow_glass', None)
+        if helper is not None:
+            helper.sync()
+
+    def _separator_xs(self):
+        """x of each divider: before every shown tab but the first, not beside the selected one."""
+        shown = [i for i, btn in enumerate(self._buttons) if not btn.isHidden()]
+        return [self._buttons[i].x() for k, i in enumerate(shown)
+                if k > 0 and i != self._current and shown[k - 1] != self._current]
+
     # ── 切换 Tab ──────────────────────────────────────────
     def select(self, index):
         if index == self._current:
             return
+        if 0 <= index < len(self._buttons) and self._buttons[index].isHidden():
+            self._buttons[index].setHidden(False)   # opened from elsewhere: it shows while it is the current one
+            layout = self.layout()
+            if layout is not None:
+                layout.invalidate()
+                layout.activate()
         self._current = index
         self._apply_button_styles()
         target = self._pill_rect_for(index)
@@ -4971,10 +5391,7 @@ class PillNavBar(QWidget):
         dark = self._theme == 'dark'
         if self._buttons:
             painter.setPen(QPen(palette['separator'], 1))
-            for i in range(1, len(self._buttons)):
-                if i == self._current or i == self._current + 1:
-                    continue
-                x = self._buttons[i].x()
+            for x in self._separator_xs():
                 painter.drawLine(x, 9, x, self.height() - 9)
         if self._pill_rect.isValid():
             pill_rr = self._pill_rect.height() / 2.0
@@ -4982,6 +5399,8 @@ class PillNavBar(QWidget):
             painter.setBrush(QBrush(QColor(255, 255, 255, 46) if dark else QColor(0, 0, 0, 30)))
             painter.drawRoundedRect(self._pill_rect, pill_rr, pill_rr)
         for i, btn in enumerate(self._buttons):
+            if btn.isHidden():
+                continue
             font = QFont(btn.font())
             font.setPixelSize(13)
             font.setWeight(QFont.Weight.DemiBold if i == self._current else QFont.Weight.Normal)
@@ -5015,11 +5434,7 @@ class PillNavBar(QWidget):
             sep_pen = QPen(palette['separator'])
             sep_pen.setWidth(1)
             painter.setPen(sep_pen)
-            for i in range(1, len(self._buttons)):
-                # suppress separators on both sides of the selected pill
-                if i == self._current or i == self._current + 1:
-                    continue
-                x = self._buttons[i].x()
+            for x in self._separator_xs():   # none on either side of the selected pill
                 painter.drawLine(x, 9, x, self.height() - 9)
 
         # 3. 选中的深灰药丸（后于分隔符绘制 → 覆盖紧邻的竖线）
@@ -5098,11 +5513,17 @@ def on_theme_changed(callback):
 
 def _run_theme_callbacks():
     dark = is_dark_theme(app)
-    for callback in list(_THEME_CALLBACKS):
-        try:
-            callback(dark)
-        except Exception:
-            logging.exception('theme callback failed')
+    # every window's new look opens as a circle (style book 5.6.5; Broccoli and Watermelon do the same in their
+    # own apply_theme)
+    reveals = begin_system_theme_reveals(dark)
+    try:
+        for callback in list(_THEME_CALLBACKS):
+            try:
+                callback(dark)
+            except Exception:
+                logging.exception('theme callback failed')
+    finally:
+        open_theme_reveals(reveals)
 
 
 if NSObject is not None and objc is not None:
@@ -5125,6 +5546,7 @@ def install_theme_observer():
         NSDistributedNotificationCenter.defaultCenter().addObserver_selector_name_object_(
             observer, NSSelectorFromString("themeChanged:"), "AppleInterfaceThemeChangedNotification", None)
         _THEME_OBSERVER.append(observer)
+        theme_reveal_start_look(is_dark_theme(app))
         return observer
     except Exception:
         return None
